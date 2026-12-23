@@ -1,6 +1,6 @@
 /*
  * NODOv1 - Erko-Electronics
- * Nasluch magistrali CAN w pojezdzie + wyzwalanie przekaznikow nauczona ramka.
+  * In-vehicle CAN bus listener + relay triggering by a learned frame.
  *
  * SPDX-License-Identifier: GPL-3.0-or-later
  * Copyright (C) 2026 Eryk Kozina, Erko-Electronics <office@erkoelectronics.com>
@@ -11,14 +11,14 @@
  * Foundation, either version 3 of the License, or (at your option) any later
  * version. It is distributed WITHOUT ANY WARRANTY; see the LICENSE file.
  *
- * Sprzet:  ESP32-S3 + MCP2518FD (SPI) + OLED SSD1306 (I2C) + 3 przyciski + 2 przekazniki
- * Biblio.: Longan_CANFD, Adafruit SSD1306 / GFX
+  * Hardware: ESP32-S3 + MCP2518FD (SPI) + OLED SSD1306 (I2C) + 3 buttons + 2 relays
+  * Libs:     Longan_CANFD, Adafruit SSD1306 / GFX
  *
- * Architektura:
- *   - canTask (rdzen 0): jako jedyny rozmawia z MCP2518FD. Oproznia FIFO, prowadzi
- *     tablice ID, ocenia wyzwalacze i steruje przekaznikami. Nie zalezy od ekranu.
- *   - loop()  (rdzen 1): przyciski, menu, OLED, LED, logi paliwa.
- *   - Dane wspolne chroni canMux (krotkie sekcje krytyczne).
+  * Architecture:
+  *   - canTask (core 0): the only one talking to the MCP2518FD. Drains the FIFO, maintains
+  *     the ID table, evaluates triggers and drives the relays. Independent of the display.
+  *   - loop()  (core 1): buttons, menu, OLED, LED, fuel logs.
+  *   - Shared data is protected by canMux (short critical sections).
  */
 
 #include <Arduino.h>
@@ -30,23 +30,32 @@
 #include <mcp2518fd_can.h>
 #include "mcp2518fd_can_dfs.h"
 
-/* ===================== KONFIGURACJA ===================== */
-#define FW_VERSION        "01.2026"
+/* ===================== CONFIGURATION ===================== */
+// Firmware version - Semantic Versioning (MAJOR.MINOR.PATCH):
+//   MAJOR - incompatible changes (e.g. stored settings layout, serial protocol)
+//   MINOR - new backward-compatible features
+//   PATCH - backward-compatible bug fixes
+#define FW_VERSION_MAJOR  0
+#define FW_VERSION_MINOR  0
+#define FW_VERSION_PATCH  0
+#define FW_STR_(x)        #x
+#define FW_STR(x)         FW_STR_(x)
+#define FW_VERSION        FW_STR(FW_VERSION_MAJOR) "." FW_STR(FW_VERSION_MINOR) "." FW_STR(FW_VERSION_PATCH)
 
 #define CAN_CLOCK         MCP2518FD_40MHz
-// Domyslne ustawienia magistrali (zmienisz je tez w menu Ustawienia > CAN):
-// CAN_RATE_DEFAULT - indeks w tabeli CAN_RATES (3 = 500 kbit/s)
-// CAN_ACK_DEFAULT  - 0 = tylko nasluch: uklad NIE potwierdza ramek (ACK) i nie nadaje
-//                    ramek bledu, jest niewidoczny dla auta. Uwaga: w tym trybie uklad
-//                    nie zglasza tez bledow, wiec przy zlej predkosci po prostu milczy.
-//                    1 = normalny (z ACK), tak pracowal pierwotny kod.
+// Default bus settings (can also be changed in menu Settings > CAN):
+// CAN_RATE_DEFAULT - index into the CAN_RATES table (3 = 500 kbit/s)
+// CAN_ACK_DEFAULT  - 0 = listen-only: the chip does NOT acknowledge frames (ACK) and sends
+//                    no error frames, it is invisible to the car. Note: in this mode the chip
+//                    also reports no errors, so with a wrong bitrate it simply stays silent.
+//                    1 = normal (with ACK), how the original code worked.
 #define CAN_RATE_DEFAULT  3
 #define CAN_ACK_DEFAULT   0
-// 1 = wypisuj kazda ramke na Serial. Tylko do diagnostyki - spowalnia odbior.
+// 1 = print every frame to Serial. Diagnostics only - slows down reception.
 #define CAN_SERIAL_DUMP   0
 
-// Dekodowanie poziomu paliwa. FUEL_CAN_ID = 0 -> brak dekodowania, logi wylaczone.
-// Dla ID 29-bit dodaj CAN_EXT_FLAG. Procent = bajt * FUEL_SCALE.
+// Fuel level decoding. FUEL_CAN_ID = 0 -> no decoding, logs disabled.
+// For 29-bit IDs add CAN_EXT_FLAG. Percent = byte * FUEL_SCALE.
 #ifndef FUEL_CAN_ID
 #define FUEL_CAN_ID       0
 #endif
@@ -57,20 +66,20 @@
 #define FUEL_SCALE        (100.0f / 255.0f)
 #endif
 
-#define LEARN_HOLD_MS     3000UL    // przytrzymanie OK = wejscie w tryb uczenia
+#define LEARN_HOLD_MS     3000UL    // holding OK = enter learn mode
 #define SCREENSAVER_MS    60000UL
 #define SPLASH_MS         2000UL
 #define FUEL_LOG_MS       60000UL
-#define FUEL_STALE_MS     10000UL   // brak ramki paliwa dluzej = brak danych (np. zaplon wylaczony)
-#define FUEL_SETTLE_MS    10000UL   // po wybudzeniu czekamy, az wskazanie paliwa sie ustali
-#define FUEL_SAVE_MS      60000UL   // najczesciej tak zapisujemy poziom paliwa do NVS...
-#define FUEL_SAVE_DELTA   1.5f      // ...i tylko, gdy zmienil sie co najmniej o tyle
-#define BUS_SILENCE_MS    30000UL   // cisza na CAN = postoj; w trybie Antykradziez zalacza blokade
+#define FUEL_STALE_MS     10000UL   // no fuel frame for longer = no data (e.g. ignition off)
+#define FUEL_SETTLE_MS    10000UL   // after wake-up wait until the fuel reading settles
+#define FUEL_SAVE_MS      60000UL   // save fuel level to NVS at most this often...
+#define FUEL_SAVE_DELTA   1.5f      // ...and only if it changed by at least this much
+#define BUS_SILENCE_MS    30000UL   // CAN silence = parked; in Anti-theft mode engages the immobilizer
 #define DEBOUNCE_MS       25UL
 #define DRAW_PERIOD_MS    100UL
-#define CAN_RX_BATCH      200       // max ramek w jednym przebiegu zadania CAN
+#define CAN_RX_BATCH      200       // max frames per CAN task pass
 
-/* ===================== PINY ===================== */
+/* ===================== PINS ===================== */
 #define CAN_CS      10
 #define CAN_INT     14
 #define CAN_STANDBY 4
@@ -93,21 +102,21 @@
 #define SCREEN_HEIGHT 64
 
 /* =====================================================================
- * SILNIK WYZWALACZY - czysta logika, bez zaleznosci od sprzetu.
- * (Sekcja miedzy znacznikami jest testowana na PC.)
+  * TRIGGER ENGINE - pure logic, no hardware dependencies.
+  * (The section between the markers is unit-tested on PC.)
  * ===================================================================== */
 // ==== TRIGGER ENGINE BEGIN ====
-#define CAN_EXT_FLAG           0x80000000UL   // bit 31 w ID = ramka rozszerzona (29 bit)
+#define CAN_EXT_FLAG           0x80000000UL   // bit 31 of the ID = extended frame (29-bit)
 #define DOUBLECLICK_WINDOW_MS  3000UL
 #define TRIGGER_CFG_VERSION    2
-#define COND_TIMEOUT_MS        3000UL  // brak ramki warunku dluzej = warunek niespelniony
+#define COND_TIMEOUT_MS        3000UL  // no condition frame for longer = condition not met
 
 enum TriggerMode : uint8_t {
-  TRIG_DISABLED = 0,   // wyzwalacz wylaczony (ramka zostaje zapamietana)
-  TRIG_RISE,           // warunek wlasnie zaczal byc spelniony
-  TRIG_FALL,           // warunek wlasnie przestal byc spelniony
-  TRIG_FOLLOW,         // przekaznik zalaczony tak dlugo, jak warunek jest spelniony
-  TRIG_DOUBLECLICK,    // dwa zbocza narastajace w oknie DOUBLECLICK_WINDOW_MS
+  TRIG_DISABLED = 0,   // trigger disabled (frame stays stored)
+  TRIG_RISE,           // condition just became true
+  TRIG_FALL,           // condition just became false
+  TRIG_FOLLOW,         // relay on for as long as the condition holds
+  TRIG_DOUBLECLICK,    // two rising edges within DOUBLECLICK_WINDOW_MS
   TRIG_MODE_COUNT
 };
 
@@ -121,37 +130,37 @@ enum TriggerAction : uint8_t {
 
 enum TriggerResult : uint8_t {
   TR_NONE = 0,
-  TR_FIRE,      // wykonaj cfg.action
-  TR_SET_ON,    // tryb FOLLOW: zalacz
-  TR_SET_OFF    // tryb FOLLOW: wylacz
+  TR_FIRE,      // execute cfg.action
+  TR_SET_ON,    // FOLLOW mode: turn on
+  TR_SET_OFF    // FOLLOW mode: turn off
 };
 
-// Dodatkowy warunek wyzwalacza, np. "tylko w trybie Sport".
-// Spelniony, gdy (dane[byteIndex] & mask) == value (albo odwrotnie przy invert).
+// Additional trigger condition, e.g. "only in Sport mode".
+// Met when (data[byteIndex] & mask) == value (or the opposite with invert).
 struct TriggerCondition {
-  uint8_t  enabled;    // 0 = warunek wylaczony (wyzwalacz dziala zawsze)
-  uint8_t  invert;     // 1 = "tylko gdy NIE spelniony"
+  uint8_t  enabled;    // 0 = condition disabled (trigger always works)
+  uint8_t  invert;     // 1 = "only when NOT met"
   uint8_t  byteIndex;
-  uint8_t  mask;       // 0 = brak nauczonego warunku
+  uint8_t  mask;       // 0 = no learned condition
   uint8_t  value;
   uint8_t  reserved[3];
   uint32_t canId;
 };
 
-// Wyzwalacz: (dane[byteIndex] & mask) == value
+// Trigger: (data[byteIndex] & mask) == value
 struct TriggerConfig {
   uint8_t  version;
   uint8_t  mode;       // TriggerMode
   uint8_t  action;     // TriggerAction
   uint8_t  byteIndex;
-  uint8_t  mask;       // 0 = brak nauczonej ramki
+  uint8_t  mask;       // 0 = no learned frame
   uint8_t  value;
   uint16_t pulseMs;
-  uint32_t canId;      // z CAN_EXT_FLAG dla ID 29-bit
+  uint32_t canId;      // with CAN_EXT_FLAG for 29-bit IDs
   TriggerCondition cond;
 };
 
-// Uklad z poprzedniej wersji firmware (v1, bez warunku) - do odczytu starych ustawien.
+// Layout from the previous firmware version (v1, no condition) - to read old settings.
 struct TriggerConfigV1 {
   uint8_t  version;
   uint8_t  mode;
@@ -164,7 +173,7 @@ struct TriggerConfigV1 {
 };
 
 struct CondState {
-  bool     known;      // widzielismy ramke warunku
+  bool     known;      // condition frame has been seen
   bool     match;
   uint32_t lastMs;
 };
@@ -177,7 +186,7 @@ static inline void condFeed(const TriggerCondition &c, CondState &st, uint32_t c
   st.lastMs = nowMs;
 }
 
-// true = wyzwalacz moze dzialac. Brak lub nieaktualna ramka warunku = NIE (bezpiecznie).
+// true = trigger may act. Missing or stale condition frame = NO (fail-safe).
 static inline bool condActive(const TriggerCondition &c, const CondState &st, uint32_t nowMs) {
   if (!c.enabled || c.mask == 0) return true;
   if (!st.known || (uint32_t)(nowMs - st.lastMs) > COND_TIMEOUT_MS) return false;
@@ -185,7 +194,7 @@ static inline bool condActive(const TriggerCondition &c, const CondState &st, ui
 }
 
 struct TriggerState {
-  bool     primed;      // widzielismy juz ramke od ostatniej zmiany konfiguracji
+  bool     primed;      // frame seen since the last configuration change
   bool     prevMatch;
   uint8_t  clickCount;
   uint32_t clickTime;
@@ -210,8 +219,8 @@ static inline void triggerConfigClear(TriggerConfig &cfg) {
   memset(&cfg.cond, 0, sizeof(cfg.cond));
 }
 
-// Wolane dla kazdej odebranej ramki. Pierwsza ramka po (re)konfiguracji tylko
-// ustala stan poczatkowy - zbocza nie generuje (wyjatek: FOLLOW ustawia stan).
+// Called for every received frame. The first frame after (re)configuration only
+// sets the initial state - no edge is generated (exception: FOLLOW sets the state).
 static TriggerResult triggerEvaluate(const TriggerConfig &cfg, TriggerState &st,
                                      uint32_t canId, uint8_t len,
                                      const uint8_t *data, uint32_t nowMs) {
@@ -248,7 +257,7 @@ static TriggerResult triggerEvaluate(const TriggerConfig &cfg, TriggerState &st,
   }
 }
 
-/* ---- Uczenie: czekamy na zmiane wybranego bajtu w wybranej ramce ---- */
+/* ---- Learning: wait for a change of the selected byte in the selected frame ---- */
 enum LearnPhase : uint8_t { LEARN_IDLE = 0, LEARN_ARMED, LEARN_DONE };
 
 struct LearnState {
@@ -256,13 +265,13 @@ struct LearnState {
   bool     haveBaseline;
   uint8_t  byteIndex;
   uint8_t  baseline;
-  uint8_t  mask;     // bity, ktore sie zmienily
-  uint8_t  value;    // nowy stan tych bitow
+  uint8_t  mask;     // bits that changed
+  uint8_t  value;    // new state of those bits
   uint32_t canId;
 };
 
-// baseline = stan spoczynkowy bajtu (to, co bylo widac w monitorze). Gdy go nie
-// znamy (haveBaseline = false), stanem spoczynkowym bedzie pierwsza odebrana ramka.
+// baseline = idle state of the byte (what was visible in the monitor). When it is
+// unknown (haveBaseline = false), the first received frame becomes the idle state.
 static inline void learnArm(LearnState &ls, uint32_t canId, uint8_t byteIndex,
                             bool haveBaseline, uint8_t baseline) {
   ls.phase = LEARN_ARMED;
@@ -274,7 +283,7 @@ static inline void learnArm(LearnState &ls, uint32_t canId, uint8_t byteIndex,
   ls.canId = canId;
 }
 
-// Pierwsza ramka rozniaca sie od stanu spoczynkowego = zdarzenie.
+// First frame differing from the idle state = event.
 static void learnFeed(LearnState &ls, uint32_t canId, uint8_t len, const uint8_t *data) {
   if (ls.phase != LEARN_ARMED) return;
   if (canId != ls.canId || ls.byteIndex >= len) return;
@@ -292,22 +301,22 @@ static void learnFeed(LearnState &ls, uint32_t canId, uint8_t len, const uint8_t
     ls.phase = LEARN_DONE;
   }
 }
-/* ---- Szukanie przycisku / stanu na calej magistrali ----
- * 1) TLO: przez kilka sekund nic nie ruszamy. Dla kazdego ID zapamietujemy bity,
- *    ktore zmieniaja sie same (liczniki, sumy kontrolne, sygnaly ciagle) = "szum".
- * 2) OKNA PROWADZONE PRZEZ URZADZENIE: N razy "WCISNIJ I TRZYMAJ" i "PUSC" (dla stanu:
- *    "WLACZ" i "WYLACZ"), za kazdym razem o innej, losowej dlugosci. Kandydat musi:
- *    - zaczac odchylenie od tla zaraz po poleceniu "wcisnij",
- *    - trwac w nim do konca okna (przycisk trzymany / stan wlaczony),
- *    - wrocic do tla zaraz po "pusc" i juz w nim zostac,
- *    - za kazdym razem zmienic te same bity.
- *    Sygnal, ktory zmienia sie sam (pulsujace liczniki, bity zegara), nie odtworzy
- *    trzech losowych czasow trzymania - praktycznie zero falszywych wynikow.
- *    Ta sama regula odroznia stan (np. Sport) od chwilowego przelacznika.
- *    Dla stanu (np. tryb Sport) odchylenie musi trwac jeszcze pod koniec okna "wlacz"
- *    - to odroznia ramke stanu od chwilowej ramki przelacznika.
- * Ograniczenia: tylko pierwsze FINDER_BYTES bajtow ramki i tylko ID widziane w tle
- * (ramka wysylana wylacznie w chwili wcisniecia nie zostanie znaleziona).
+/* ---- Searching for a button / state across the whole bus ----
+  * 1) BASELINE: nothing is touched for a few seconds. For each ID we record the bits
+  *    that change on their own (counters, checksums, continuous signals) = "noise".
+  * 2) DEVICE-GUIDED WINDOWS: N times "PRESS AND HOLD" and "RELEASE" (for a state:
+  *    "ON" and "OFF"), each time with a different, random length. A candidate must:
+  *    - start deviating from the baseline right after the "press" prompt,
+  *    - stay deviated until the end of the window (button held / state on),
+  *    - return to the baseline right after "release" and stay there,
+  *    - change the same bits every time.
+  *    A signal that changes on its own (pulsing counters, clock bits) will not reproduce
+  *    three random hold times - practically zero false positives.
+  *    The same rule distinguishes a state (e.g. Sport) from a momentary switch.
+  *    For a state (e.g. Sport mode) the deviation must still last at the end of the "on"
+  *    window - this distinguishes a state frame from a momentary switch frame.
+  * Limitations: only the first FINDER_BYTES bytes of a frame and only IDs seen during
+  * baseline (a frame sent only at the moment of pressing will not be found).
  */
 #define FINDER_MAX_IDS   128
 #define FINDER_BYTES     8
@@ -317,32 +326,32 @@ enum FinderPhase : uint8_t { FIND_IDLE = 0, FIND_BASELINE, FIND_PRESS };
 
 struct FinderSlot {
   uint32_t id;
-  uint8_t  base[FINDER_BYTES];      // stan w tle (ostatnia wartosc z fazy tla)
-  uint8_t  noise[FINDER_BYTES];     // bity zmieniajace sie same
-  uint8_t  mask[FINDER_BYTES];      // bity odchylone w oknach "wcisnij"
-  uint8_t  value[FINDER_BYTES];     // stan bajtu przy pierwszym odchyleniu
-  uint8_t  pressHits[FINDER_BYTES]; // bitmapa okien "wcisnij", w ktorych bajt sie odchylil
-  uint8_t  lateHits[FINDER_BYTES];  // to samo, ale pod koniec okna (stan utrzymany)
-  uint8_t  pattern[FINDER_BYTES];   // bity zmienione przy pierwszym odchyleniu - musza byc
-                                    // takie same w kazdym oknie (przycisk tak, licznik nie)
-  uint8_t  bad;                     // bitmapa bajtow odchylonych w oknie "pusc" = odrzucone
-  bool     inBaseline;              // ID widziane w fazie tla
+  uint8_t  base[FINDER_BYTES];      // baseline state (last value from the baseline phase)
+  uint8_t  noise[FINDER_BYTES];     // bits changing on their own
+  uint8_t  mask[FINDER_BYTES];      // bits deviated in "press" windows
+  uint8_t  value[FINDER_BYTES];     // byte state at the first deviation
+  uint8_t  pressHits[FINDER_BYTES]; // bitmap of "press" windows in which the byte deviated
+  uint8_t  lateHits[FINDER_BYTES];  // same, but at the end of the window (state held)
+  uint8_t  pattern[FINDER_BYTES];   // bits changed at the first deviation - must be
+                                    // the same in every window (button yes, counter no)
+  uint8_t  bad;                     // bitmap of bytes deviated in a "release" window = rejected
+  bool     inBaseline;              // ID seen during the baseline phase
 };
 
 struct Finder {
   uint8_t    phase;
   uint16_t   n;
-  uint8_t    window;       // numer okna 0..N-1
-  bool       inPress;      // okno "wcisnij" (true) albo "pusc" (false)
-  bool       early;        // poczatek okna "wcisnij" - tylko wtedy wolno zaczac odchylenie
-  bool       late;         // koncowka okna "wcisnij"
-  bool       check;        // okno "pusc" po czasie na reakcje - odchylenie dyskwalifikuje
+  uint8_t    window;       // window number 0..N-1
+  bool       inPress;      // "press" window (true) or "release" (false)
+  bool       early;        // start of a "press" window - only then may a deviation begin
+  bool       late;         // end part of a "press" window
+  bool       check;        // "release" window after the reaction time - a deviation disqualifies
   FinderSlot s[FINDER_MAX_IDS];
 };
 
 struct FinderResult {
   bool     found;
-  uint8_t  candidates;     // ile bajtow spelnilo warunek
+  uint8_t  candidates;     // how many bytes met the condition
   uint32_t canId;
   uint8_t  byteIndex;
   uint8_t  mask;
@@ -375,7 +384,7 @@ static void finderBeginPress(Finder &f) {
   }
 }
 
-// Ustawiane przez ekran wedlug zegara: ktore okno trwa i czy jestesmy w jego koncowce.
+// Set by the screen based on its clock: which window is running and whether we are near its end.
 static void finderSetWindow(Finder &f, uint8_t window, bool inPress, bool early, bool late, bool check) {
   f.window = window;
   f.inPress = inPress;
@@ -402,7 +411,7 @@ static void finderFeed(Finder &f, uint32_t id, uint8_t len, const uint8_t *data,
     sl->inBaseline = (f.phase == FIND_BASELINE);
     for (uint8_t b = 0; b < FINDER_BYTES; b++) {
       sl->base[b] = b < nb ? data[b] : 0;
-      // bajty, ktorych ramka nie ma, oraz ID nowe w fazie wciskania -> ignorowane
+      // bytes the frame lacks, and IDs new during the press phase -> ignored
       sl->noise[b] = (sl->inBaseline && b < nb) ? 0x00 : 0xFF;
       sl->mask[b] = sl->value[b] = sl->pressHits[b] = sl->lateHits[b] = sl->pattern[b] = 0;
     }
@@ -415,7 +424,7 @@ static void finderFeed(Finder &f, uint32_t id, uint8_t len, const uint8_t *data,
         sl->noise[b] |= sl->base[b] ^ data[b];
         sl->base[b] = data[b];
       } else {
-        sl->noise[b] = 0xFF;            // krotsza ramka - bajt niepewny
+        sl->noise[b] = 0xFF;            // shorter frame - byte uncertain
       }
     }
     return;
@@ -429,25 +438,25 @@ static void finderFeed(Finder &f, uint32_t id, uint8_t len, const uint8_t *data,
     const uint8_t diff = (data[b] ^ sl->base[b]) & stable;
     if (!diff) continue;
     if (f.inPress) {
-      if (!(sl->pressHits[b] & wbit)) {          // pierwsze odchylenie w tym oknie
-        if (!f.early) sl->bad |= (uint8_t)(1u << b);                      // za pozno po poleceniu
+      if (!(sl->pressHits[b] & wbit)) {          // first deviation in this window
+        if (!f.early) sl->bad |= (uint8_t)(1u << b);                      // too late after the prompt
         if (!sl->pressHits[b]) { sl->value[b] = data[b]; sl->pattern[b] = diff; }
-        else if (diff != sl->pattern[b]) sl->bad |= (uint8_t)(1u << b);   // inny wzor = nie przycisk
+        else if (diff != sl->pattern[b]) sl->bad |= (uint8_t)(1u << b);   // different pattern = not a button
       }
       sl->pressHits[b] |= wbit;
       if (f.late) sl->lateHits[b] |= wbit;
       sl->mask[b] |= diff;
     } else if (f.check) {
-      sl->bad |= (uint8_t)(1u << b);   // zmiana bez wciskania = nie nasz przycisk
+      sl->bad |= (uint8_t)(1u << b);   // change without pressing = not our button
     }
   }
 }
 
 static uint8_t popcount8(uint8_t v) { uint8_t c = 0; while (v) { c += v & 1; v >>= 1; } return c; }
 
-// Kandydat: w kazdym oknie "wcisnij" odchylil sie zaraz po poleceniu i trwal do konca
-// okna, a w oknach "pusc" wrocil i zostal w tle. Przy kilku: najmniej zmienionych bitow,
-// potem najnizsze ID.
+// Candidate: in every "press" window it deviated right after the prompt and lasted until
+// the end of the window, and in "release" windows it returned to baseline and stayed. With several:
+// fewest changed bits, then the lowest ID.
 static FinderResult finderEvaluate(const Finder &f) {
   FinderResult r = {false, 0, 0, 0, 0, 0};
   const uint8_t need = (uint8_t)((1u << FINDER_PRESSES) - 1);
@@ -474,7 +483,7 @@ static FinderResult finderEvaluate(const Finder &f) {
   return r;
 }
 
-/* ---- SLCAN (Lawicel) - protokol przejsciowki USB-CAN (SavvyCAN, slcand, Cangaroo) ---- */
+/* ---- SLCAN (Lawicel) - USB-CAN adapter protocol (SavvyCAN, slcand, Cangaroo) ---- */
 static const char HEXCH[] = "0123456789ABCDEF";
 
 static int hexVal(char c) {
@@ -484,8 +493,8 @@ static int hexVal(char c) {
   return -1;
 }
 
-// Ramka -> tekst SLCAN, np. "t1D6820401000FF000000\r" (z 4-cyfrowym czasem w ms, gdy ts).
-// Zwraca dlugosc albo 0 dla ramek dluzszych niz 8 B (klasyczny SLCAN ich nie opisze).
+// Frame -> SLCAN text, e.g. "t1D6820401000FF000000\r" (with a 4-digit ms timestamp when ts).
+// Returns the length, or 0 for frames longer than 8 B (classic SLCAN cannot describe them).
 static int slcanFormat(char *out, uint32_t id, uint8_t len, const uint8_t *data,
                        bool ts, uint16_t tsMs) {
   if (len > 8) return 0;
@@ -506,7 +515,7 @@ static int slcanFormat(char *out, uint32_t id, uint8_t len, const uint8_t *data,
   return n;
 }
 
-// "t1238112233..." / "T12345678..." -> ramka do nadania. false = blad skladni.
+// "t1238112233..." / "T12345678..." -> frame to transmit. false = syntax error.
 static bool slcanParseTx(const char *s, uint32_t &id, uint8_t &len, uint8_t *data) {
   const bool ext = (s[0] == 'T');
   if (s[0] != 't' && s[0] != 'T') return false;
@@ -517,7 +526,7 @@ static bool slcanParseTx(const char *s, uint32_t &id, uint8_t &len, uint8_t *dat
   for (int i = 1; i <= idDigits; i++) { const int h = hexVal(s[i]); if (h < 0) return false; v = (v << 4) | h; }
   const int l = hexVal(s[idDigits + 1]);
   if (l < 0 || l > 8) return false;
-  if (slen < (size_t)(idDigits + 2 + l * 2)) return false;   // nie czytamy poza koniec tekstu
+  if (slen < (size_t)(idDigits + 2 + l * 2)) return false;   // do not read past the end of the text
   for (int i = 0; i < l; i++) {
     const int hi = hexVal(s[idDigits + 2 + i * 2]), lo = hexVal(s[idDigits + 3 + i * 2]);
     if (hi < 0 || lo < 0) return false;
@@ -529,21 +538,21 @@ static bool slcanParseTx(const char *s, uint32_t &id, uint8_t &len, uint8_t *dat
   return true;
 }
 
-// "S0".."S8" -> bit/s (0 = nieznane)
+// "S0".."S8" -> bit/s (0 = unknown)
 static uint32_t slcanBitrate(char d) {
   static const uint32_t r[] = {10000, 20000, 50000, 100000, 125000, 250000, 500000, 800000, 1000000};
   return (d >= '0' && d <= '8') ? r[d - '0'] : 0;
 }
 
-/* ---- Parametry Live data: wartosc z 1-2 bajtow ramki, ze skala i przesunieciem ---- */
+/* ---- Live data parameters: value from 1-2 frame bytes, with scale and offset ---- */
 #define LIVE_SIGNALS 6
 
 struct LiveSignal {
-  char     name[8];       // pusta nazwa = pozycja nieuzywana
+  char     name[8];       // empty name = unused slot
   char     unit[6];
   uint8_t  startByte;
-  uint8_t  bytes;         // 1 lub 2
-  uint8_t  bigEndian;     // 2 bajty: 0 = mlodszy pierwszy (Intel), 1 = starszy pierwszy (Motorola)
+  uint8_t  bytes;         // 1 or 2
+  uint8_t  bigEndian;     // 2 bytes: 0 = low byte first (Intel), 1 = high byte first (Motorola)
   uint8_t  isSigned;
   uint8_t  decimals;
   uint8_t  reserved;
@@ -566,9 +575,9 @@ static bool liveDecode(const LiveSignal &sg, uint8_t len, const uint8_t *data, f
   return true;
 }
 
-// Polecenie: sig <1-6> <nazwa> <id hex> <bajt> <1|2> <le|be|les|bes> <skala> <offset> <jedn> [miejsca po przecinku]
-//            sig <1-6> del
-// Zwraca numer pozycji (0-5), -1 = blad. del=true dla usuniecia.
+// Command: sig <1-6> <name> <id hex> <byte> <1|2> <le|be|les|bes> <scale> <offset> <unit> [decimals]
+//          sig <1-6> del
+// Returns the slot number (0-5), -1 = error. del=true for deletion.
 static int liveParseCommand(const char *line, LiveSignal &sg, bool &del) {
   char name[16] = {0}, idTxt[16] = {0}, fmt[8] = {0}, unit[16] = {0};
   int slot = 0, startByte = 0, bytes = 0, decimals = 1;
@@ -608,19 +617,19 @@ static int liveParseCommand(const char *line, LiveSignal &sg, bool &del) {
   sg.offset = offset;
   return slot - 1;
 }
-/* ---- Antykradziez: kod = N wcisniec nauczonego przycisku ---- */
-#define GUARD_CLICK_GAP_MS  1500UL   // przerwa po ostatnim wcisnieciu konczy wpisywanie kodu
+/* ---- Anti-theft: code = N presses of the learned button ---- */
+#define GUARD_CLICK_GAP_MS  1500UL   // a pause after the last press ends code entry
 #define GUARD_CFG_VERSION   1
 #define GUARD_MAX_CLICKS    5
 
 struct GuardConfig {
   uint8_t  version;
-  uint8_t  relay;      // przekaznik blokady rozrusznika (0 = RL1, 1 = RL2)
-  uint8_t  nc;         // 0 = przekaznik ZAL = start dozwolony (styk NO), 1 = ZAL = blokada (styk NC)
-  uint8_t  clicks;     // ile wcisniec otwiera blokade (1..GUARD_MAX_CLICKS)
-  uint8_t  fuelThr;    // prog alarmu paliwa w jednostkach zrodla (0 = alarm wylaczony)
+  uint8_t  relay;      // starter immobilizer relay (0 = RL1, 1 = RL2)
+  uint8_t  nc;         // 0 = relay ON = start allowed (NO contact), 1 = ON = blocked (NC contact)
+  uint8_t  clicks;     // how many presses unlock (1..GUARD_MAX_CLICKS)
+  uint8_t  fuelThr;    // fuel alarm threshold in source units (0 = alarm disabled)
   uint8_t  byteIndex;
-  uint8_t  mask;       // 0 = kod nienauczony
+  uint8_t  mask;       // 0 = code not learned
   uint8_t  value;
   uint32_t canId;
 };
@@ -628,7 +637,7 @@ struct GuardConfig {
 struct GuardCodeState {
   bool     primed;
   bool     prevMatch;
-  uint8_t  count;      // wcisniecia w biezacej probie
+  uint8_t  count;      // presses in the current attempt
   uint32_t lastRise;
 };
 
@@ -639,7 +648,7 @@ static inline void guardConfigClear(GuardConfig &g) {
   g.fuelThr = 10;
 }
 
-// Dla kazdej ramki: liczy wcisniecia przycisku kodu.
+// For every frame: counts presses of the code button.
 static inline void guardFeed(const GuardConfig &g, GuardCodeState &st, uint32_t canId,
                              uint8_t len, const uint8_t *data, uint32_t nowMs) {
   if (g.mask == 0 || canId != g.canId || g.byteIndex >= len) return;
@@ -653,8 +662,8 @@ static inline void guardFeed(const GuardConfig &g, GuardCodeState &st, uint32_t 
   st.lastRise = nowMs;
 }
 
-// Wolane cyklicznie. true = wlasnie wpisano poprawny kod: dokladnie g.clicks wcisniec,
-// a potem przerwa GUARD_CLICK_GAP_MS. Za duzo lub za malo wcisniec = proba odrzucona.
+// Called periodically. true = a correct code was just entered: exactly g.clicks presses,
+// followed by a GUARD_CLICK_GAP_MS pause. Too many or too few presses = attempt rejected.
 static inline bool guardCodeService(const GuardConfig &g, GuardCodeState &st, uint32_t nowMs) {
   if (st.count == 0 || (uint32_t)(nowMs - st.lastRise) <= GUARD_CLICK_GAP_MS) return false;
   const bool ok = (st.count == g.clicks);
@@ -662,8 +671,8 @@ static inline bool guardCodeService(const GuardConfig &g, GuardCodeState &st, ui
   return ok;
 }
 
-/* ---- Czujka spadku paliwa w czasie pracy: okno ostatnich probek ---- */
-#define FUEL_WATCH_SAMPLES 10   // probki co FUEL_LOG_MS -> okno 10 minut
+/* ---- Fuel drop detector while running: window of recent samples ---- */
+#define FUEL_WATCH_SAMPLES 10   // samples every FUEL_LOG_MS -> 10-minute window
 
 struct FuelWatch {
   float   s[FUEL_WATCH_SAMPLES];
@@ -673,9 +682,9 @@ struct FuelWatch {
 
 static inline void fuelWatchReset(FuelWatch &w) { w.n = 0; w.head = 0; }
 
-// Dodaje probke. Zwraca spadek (najwyzsza wartosc w oknie - biezaca), gdy >= thr;
-// 0 = brak alarmu. Po alarmie okno zaczyna sie od nowa, zeby jeden spadek nie
-// alarmowal przy kazdej kolejnej probce.
+// Adds a sample. Returns the drop (highest value in the window - current) when >= thr;
+// 0 = no alarm. After an alarm the window restarts so that a single drop does not
+// trigger an alarm on every following sample.
 static inline float fuelWatchAdd(FuelWatch &w, float v, float thr) {
   float mx = v;
   for (uint8_t i = 0; i < w.n; i++) if (w.s[i] > mx) mx = w.s[i];
@@ -694,30 +703,30 @@ static inline float fuelWatchAdd(FuelWatch &w, float v, float thr) {
 }
 // ==== TRIGGER ENGINE END ====
 
-/* ===================== OBIEKTY ===================== */
-Preferences prefsSettings;   // ustawienia
-Preferences prefsFuel;       // indeks sesji paliwa
-Preferences prefsTrig;       // nauczone wyzwalacze
-Preferences prefsLive;       // definicje parametrow Live data
+/* ===================== OBJECTS ===================== */
+Preferences prefsSettings;   // settings
+Preferences prefsFuel;       // fuel session index
+Preferences prefsTrig;       // learned triggers
+Preferences prefsLive;       // Live data parameter definitions
 
 Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, -1);
 mcp2518fd CAN(CAN_CS);
 
-/* ===================== TRYBY PRACY ===================== */
+/* ===================== OPERATING MODES ===================== */
 enum WorkMode : uint8_t {
-  MODE_ACTIVE = 0,   // nasluch + wyzwalacze steruja przekaznikami
-  MODE_LISTEN,       // sam nasluch (podglad, uczenie), przekazniki tylko recznie
-  MODE_GUARD         // Antykradziez: blokada rozrusznika + alarm paliwa (drugi przekaznik jak w Aktywny)
+  MODE_ACTIVE = 0,   // listening + triggers drive the relays
+  MODE_LISTEN,       // listening only (preview, learning), relays manual only
+  MODE_GUARD         // Anti-theft: starter immobilizer + fuel alarm (second relay as in Active)
 };
 WorkMode currentMode = MODE_ACTIVE;
 
-/* ===================== USTAWIENIA ===================== */
+/* ===================== SETTINGS ===================== */
 bool rgbEnabled = true;
 bool screenSaverEnabled = false;
-bool bluetoothEnabled = false;   // tylko zapamietana flaga - BT nie jest jeszcze zaimplementowany
+bool bluetoothEnabled = false;   // stored flag only - BT is not implemented yet
 bool canEnabled = true;
 
-/* ===================== DANE WSPOLNE (canMux) ===================== */
+/* ===================== SHARED DATA (canMux) ===================== */
 #define MAX_CAN_IDS 128
 #define NUM_RELAYS  2
 
@@ -741,7 +750,7 @@ static CondState     condState[NUM_RELAYS];
 static bool          condWasActive[NUM_RELAYS];
 static bool          triggersArmed = false;
 static LearnState    learn;
-static Finder        finder;     // szukanie przycisku (ok. 6 kB)
+static Finder        finder;     // button search (approx. 6 kB)
 
 static const uint8_t relayPins[NUM_RELAYS] = {RELAY1, RELAY2};
 static bool     relayState[NUM_RELAYS];
@@ -749,25 +758,25 @@ static bool     relayPulseActive[NUM_RELAYS];
 static uint32_t relayPulseStart[NUM_RELAYS];
 static uint16_t relayPulseLen[NUM_RELAYS];
 
-static float fuelPercent = 0.0f;   // poziom paliwa w jednostkach zrodla (domyslnie %)
-static bool  fuelValid = false;    // true dopiero po zdekodowaniu ramki paliwa
-static uint32_t fuelLastMs = 0;    // czas ostatniej ramki paliwa
-static uint32_t lastRxMs = 0;      // czas ostatniej odebranej ramki (cisza = postoj)
-static LiveSignal fuelSig;         // zrodlo paliwa (kopia parametru Live data); name[0]==0 = domyslne
+static float fuelPercent = 0.0f;   // fuel level in source units (default %)
+static bool  fuelValid = false;    // true only after a fuel frame has been decoded
+static uint32_t fuelLastMs = 0;    // time of the last fuel frame
+static uint32_t lastRxMs = 0;      // time of the last received frame (silence = parked)
+static LiveSignal fuelSig;         // fuel source (copy of a Live data parameter); name[0]==0 = default
 
 static GuardConfig    guardCfg;
 static GuardCodeState guardCode;
-static volatile bool  guardActive = false;   // tryb Antykradziez: przekaznik blokady poza wyzwalaczami
+static volatile bool  guardActive = false;   // Anti-theft mode: immobilizer relay outside of triggers
 
-/* ===================== PRZEJSCIOWKA USB-CAN (SLCAN) ===================== */
-// Odebrane ramki ida do bufora (canTask), a loop() wysyla je na port szeregowy.
+/* ===================== USB-CAN ADAPTER (SLCAN) ===================== */
+// Received frames go to a buffer (canTask), and loop() sends them to the serial port.
 #define SLCAN_RX_QUEUE  256
 #define SLCAN_TX_QUEUE  16
 
 struct SlcanFrame { uint32_t id; uint32_t ms; uint8_t len; uint8_t data[8]; };
 
-static volatile bool slcanOpen = false;        // host otworzyl kanal (O / L)
-static volatile bool slcanListen = false;      // otwarty przez L = wymuszony sam nasluch
+static volatile bool slcanOpen = false;        // host opened the channel (O / L)
+static volatile bool slcanListen = false;      // opened with L = forced listen-only
 static bool          slcanTimestamps = false;
 static SlcanFrame    slcanRx[SLCAN_RX_QUEUE];
 static uint16_t      slcanRxHead = 0, slcanRxTail = 0;
@@ -775,11 +784,11 @@ static uint32_t      slcanRxDropped = 0;
 static SlcanFrame    slcanTx[SLCAN_TX_QUEUE];
 static uint8_t       slcanTxHead = 0, slcanTxTail = 0;
 
-// Komunikaty diagnostyczne na Serial - wstrzymane, gdy port sluzy jako przejsciowka,
-// bo kazdy dodatkowy tekst psulby strumien SLCAN.
+// Diagnostic messages on Serial - suppressed while the port acts as an adapter,
+// because any extra text would corrupt the SLCAN stream.
 #define LOGF(...) do { if (!slcanOpen) Serial.printf(__VA_ARGS__); } while (0)
 
-/* ===================== STAN CAN (pisze canTask) ===================== */
+/* ===================== CAN STATE (written by canTask) ===================== */
 struct CanRate { uint32_t code; const char *name; uint32_t bps; };
 static const CanRate CAN_RATES[] = {
   {CAN20_100KBPS,  "100k", 100000},
@@ -792,23 +801,23 @@ static const uint8_t CAN_RATE_COUNT = sizeof(CAN_RATES) / sizeof(CAN_RATES[0]);
 
 static volatile uint8_t canRateIdx = CAN_RATE_DEFAULT;
 static volatile bool    canAck = CAN_ACK_DEFAULT;
-static volatile uint8_t canChipMode = 0xFF;   // tryb odczytany z ukladu (diagnostyka)
-static volatile uint8_t canErrFlags = 0;      // flagi bledow z ukladu (diagnostyka)
+static volatile uint8_t canChipMode = 0xFF;   // mode read from the chip (diagnostics)
+static volatile uint8_t canErrFlags = 0;      // error flags from the chip (diagnostics)
 
-// Automatyczne wykrywanie predkosci (zawsze bez ACK - bezpieczne dla auta)
+// Automatic bitrate detection (always without ACK - safe for the car)
 static volatile bool     canAutoRequest = false;
 static volatile bool     canAutoRunning = false;
-static volatile int8_t   canAutoProbe = -1;    // aktualnie sprawdzana predkosc
-static volatile int8_t   canAutoResult = -2;   // -2 = nie bylo, -1 = brak ruchu, >=0 = indeks
+static volatile int8_t   canAutoProbe = -1;    // bitrate currently being probed
+static volatile int8_t   canAutoResult = -2;   // -2 = not run, -1 = no traffic, >=0 = index
 static volatile uint32_t canAutoFrames = 0;
 static TaskHandle_t canTaskHandle = nullptr;
 static volatile bool canReinitRequest = false;
 static volatile bool canWantOn = false;
-static volatile bool canRunning = false;   // uklad odpowiada i jest na magistrali
-static volatile bool canError = false;     // brak ukladu albo stan bledu magistrali
-static volatile bool canOverflow = false;  // FIFO odbiorcze sie przepelnilo (zgubione ramki)
+static volatile bool canRunning = false;   // chip responds and is on the bus
+static volatile bool canError = false;     // no chip or bus error state
+static volatile bool canOverflow = false;  // receive FIFO overflowed (frames lost)
 
-/* ===================== PRZEKAZNIKI (wolac pod canMux) ===================== */
+/* ===================== RELAYS (call under canMux) ===================== */
 static void relayWriteLocked(uint8_t i, bool on) {
   relayState[i] = on;
   relayPulseActive[i] = false;
@@ -838,15 +847,15 @@ static void relayApplyLocked(uint8_t i, TriggerResult res, const TriggerConfig &
 
 static void relayServiceLocked(uint32_t nowMs) {
   for (uint8_t i = 0; i < NUM_RELAYS; i++) {
-    // odejmowanie bez znaku = odporne na przepelnienie millis()
+    // unsigned subtraction = immune to millis() overflow
     if (relayPulseActive[i] && (uint32_t)(nowMs - relayPulseStart[i]) >= relayPulseLen[i]) {
       relayWriteLocked(i, false);
     }
   }
 }
 
-// Wolane co 1 ms z canTask. Dla trybu STAN przelicza przekaznik, gdy warunek
-// zmieni sie sam (np. wyjscie z trybu Sport albo zanik ramki warunku).
+// Called every 1 ms from canTask. For STATE mode recomputes the relay when the condition
+// changes by itself (e.g. leaving Sport mode or the condition frame disappearing).
 static void condServiceLocked(uint32_t nowMs) {
   for (uint8_t r = 0; r < NUM_RELAYS; r++) {
     const bool active = condActive(trigCfg[r].cond, condState[r], nowMs);
@@ -865,14 +874,14 @@ static void relayToggleManual(uint8_t i) {
   portEXIT_CRITICAL(&canMux);
 }
 
-/* ===================== OBSLUGA RAMKI (canTask) ===================== */
+/* ===================== FRAME HANDLING (canTask) ===================== */
 static void canHandleFrame(uint32_t id, uint8_t len, const uint8_t *data, uint32_t nowMs) {
   portENTER_CRITICAL(&canMux);
 
   canRxCount++;
   lastRxMs = nowMs;
 
-  // tablica ID z ostatnimi danymi
+  // ID table with the latest data
   CanEntry *e = nullptr;
   for (uint16_t i = 0; i < canIdCount; i++) {
     if (canTable[i].id == id) { e = &canTable[i]; break; }
@@ -897,12 +906,12 @@ static void canHandleFrame(uint32_t id, uint8_t len, const uint8_t *data, uint32
 
   if (triggersArmed) {
     for (uint8_t r = 0; r < NUM_RELAYS; r++) {
-      if (guardActive && r == guardCfg.relay) continue;      // przekaznikiem blokady steruje tylko kod
+      if (guardActive && r == guardCfg.relay) continue;      // the immobilizer relay is controlled by the code only
       TriggerResult res = triggerEvaluate(trigCfg[r], trigState[r], id, len, data, nowMs);
       if (res == TR_NONE) continue;
       const bool allowed = condActive(trigCfg[r].cond, condState[r], nowMs);
-      if (res == TR_FIRE && !allowed) continue;              // np. przycisk poza trybem Sport
-      if (res == TR_SET_ON && !allowed) res = TR_SET_OFF;    // STAN: zalaczony tylko przy spelnionym warunku
+      if (res == TR_FIRE && !allowed) continue;              // e.g. button outside of Sport mode
+      if (res == TR_SET_ON && !allowed) res = TR_SET_OFF;    // STATE: on only while the condition is met
       relayApplyLocked(r, res, trigCfg[r], nowMs);
     }
   }
@@ -941,7 +950,7 @@ static void canHandleFrame(uint32_t id, uint8_t len, const uint8_t *data, uint32
   portEXIT_CRITICAL(&canMux);
 }
 
-/* ===================== START / STOP KONTROLERA (canTask) ===================== */
+/* ===================== CONTROLLER START / STOP (canTask) ===================== */
 static void canBusStart(bool on) {
   canRunning = false;
 
@@ -949,13 +958,13 @@ static void canBusStart(bool on) {
   const byte mode = !on ? CAN_CONFIGURATION_MODE
                         : (ack ? CAN_NORMAL_MODE : CAN_LISTEN_ONLY_MODE);
 
-  digitalWrite(CAN_STANDBY, on ? LOW : HIGH);   // transceiver: praca / standby
+  digitalWrite(CAN_STANDBY, on ? LOW : HIGH);   // transceiver: active / standby
   delay(5);
 
-  CAN.setMode(mode);                 // Longan: tryb trzeba ustawic PRZED begin()
-  CAN.begin(CAN_RATES[canRateIdx].code, CAN_CLOCK);   // zawsze zwraca OK - weryfikacja nizej
+  CAN.setMode(mode);                 // Longan: mode must be set BEFORE begin()
+  CAN.begin(CAN_RATES[canRateIdx].code, CAN_CLOCK);   // always returns OK - verified below
 
-  // begin() niczego nie weryfikuje, wiec potwierdzamy odczytem trybu z ukladu.
+  // begin() verifies nothing, so we confirm by reading the mode back from the chip.
   bool ok = false;
   for (int i = 0; i < 100 && !ok; i++) {
     canChipMode = CAN.getMode();
@@ -976,8 +985,8 @@ static void canBusStart(bool on) {
   else          LOGF("CAN: BLAD - MCP2518FD nie odpowiada / nie wszedl w tryb pracy\n");
 }
 
-// Sprawdza po kolei predkosci w trybie samego nasluchu i wybiera te, na ktorej
-// uklad odbiera najwiecej poprawnych ramek (CRC odrzuca smieci z zlej predkosci).
+// Probes bitrates one by one in listen-only mode and picks the one at which
+// the chip receives the most valid frames (CRC rejects garbage from a wrong bitrate).
 static void canAutoDetect() {
   byte buf[64];
   uint32_t best = 0;
@@ -1030,13 +1039,13 @@ static void canTask(void *) {
 
     int n = 0;
     if (canRunning) {
-      // Oprozniamy cale FIFO. Uwaga: readMsgBufID() w tej bibliotece zwraca OK
-      // takze przy pustym FIFO - dlatego zawsze najpierw checkReceive().
+      // Drain the whole FIFO. Note: readMsgBufID() in this library returns OK
+      // even with an empty FIFO - that is why checkReceive() always comes first.
       for (; n < CAN_RX_BATCH && CAN.checkReceive() == CAN_MSGAVAIL; n++) {
         unsigned long id = 0;
         byte ext = 0, rtr = 0, len = 0;
         CAN.readMsgBufID(0, &id, &ext, &rtr, &len, buf);
-        if (rtr) continue;               // ramka zdalna nie niesie danych
+        if (rtr) continue;               // remote frame carries no data
         if (len > sizeof(buf)) len = sizeof(buf);
         if (ext) id |= CAN_EXT_FLAG;
 
@@ -1055,13 +1064,13 @@ static void canTask(void *) {
         canErrFlags = ef;
         canChipMode = CAN.getMode();
         canError = (ef & (CAN_RX_BUS_PASSIVE_STATE | CAN_TX_BUS_PASSIVE_STATE | CAN_TX_BUS_OFF_STATE)) != 0;
-        // Flaga w ukladzie jest zatrzaskiwana az do restartu CAN. Ustawi ja tez
-        // dluzszy zapis do flasha (NVS/LittleFS), bo wstrzymuje on oba rdzenie.
+        // The chip flag is latched until CAN restart. It is also set by
+        // a longer flash write (NVS/LittleFS), because it stalls both cores.
         if (CAN.readRxTxStatus() & CAN_RX_FIFO_OVERFLOW_EVENT) canOverflow = true;
       }
     }
 
-    // Nadawanie ramek zleconych przez przejsciowke (tylko gdy ACK wlaczony).
+    // Transmit frames requested by the adapter (only when ACK is enabled).
     while (canRunning) {
       SlcanFrame tx;
       bool have = false;
@@ -1077,22 +1086,22 @@ static void canTask(void *) {
     condServiceLocked(millis());
     portEXIT_CRITICAL(&canMux);
 
-    // Odpytywanie co 1 tick (1 ms) wystarcza: FIFO ukladu miesci 16 ramek, a przy
-    // 500 kbit/s w 1 ms mieszcza sie najwyzej ~4. Celowo bez przerwania na pinie INT.
+    // Polling every 1 tick (1 ms) is enough: the chip FIFO holds 16 frames, and at
+    // 500 kbit/s at most ~4 fit in 1 ms. Intentionally no interrupt on the INT pin.
     vTaskDelay(1);
   }
 }
 
-/* ---- Antykradziez: stan blokady (zmieniany tylko w loop) ---- */
+/* ---- Anti-theft: immobilizer state (changed only in loop) ---- */
 static bool     guardUnlocked = false;
 static uint32_t guardUnlockMs = 0;
 
-// Przekaznik blokady: ZAL, gdy (odblokowany XOR styk NC). Wolac pod canMux.
+// Immobilizer relay: ON when (unlocked XOR NC contact). Call under canMux.
 static void guardRelayApplyLocked() {
   relayWriteLocked(guardCfg.relay, guardUnlocked != (guardCfg.nc != 0));
 }
 
-/* Ustawia uzbrojenie wyzwalaczy i wlacza/wylacza kontroler wg trybu i ustawien. */
+/* Sets trigger arming and enables/disables the controller per mode and settings. */
 static void applyWorkMode() {
   const bool wantOn = canEnabled;
   const bool guard = currentMode == MODE_GUARD;
@@ -1100,8 +1109,8 @@ static void applyWorkMode() {
   portENTER_CRITICAL(&canMux);
   triggersArmed = wantOn && currentMode != MODE_LISTEN;
   for (uint8_t r = 0; r < NUM_RELAYS; r++) triggerReset(trigState[r]);
-  if (guardActive && !guard) relayWriteLocked(guardCfg.relay, false);   // przekaznik wraca do wyzwalaczy
-  if (guard && !guardActive) guardUnlocked = false;                     // wejscie w tryb = blokada
+  if (guardActive && !guard) relayWriteLocked(guardCfg.relay, false);   // relay goes back to triggers
+  if (guard && !guardActive) guardUnlocked = false;                     // entering the mode = locked
   guardActive = guard;
   if (guard) guardRelayApplyLocked();
   portEXIT_CRITICAL(&canMux);
@@ -1112,7 +1121,7 @@ static void applyWorkMode() {
   }
 }
 
-/* Jedna linia diagnostyki CAN (polecenie "can" na Serial). */
+/* One line of CAN diagnostics ("can" command on Serial). */
 static void canDiagPrint() {
   portENTER_CRITICAL(&canMux);
   const uint32_t rx = canRxCount;
@@ -1124,7 +1133,7 @@ static void canDiagPrint() {
                 (unsigned long)rx, (unsigned)ids);
 }
 
-/* ===================== WYZWALACZE: ZAPIS / ODCZYT ===================== */
+/* ===================== TRIGGERS: SAVE / LOAD ===================== */
 static const char *trigKey(uint8_t r) { return r == 0 ? "rl1" : "rl2"; }
 
 static void triggerGet(uint8_t r, TriggerConfig &out) {
@@ -1135,7 +1144,7 @@ static void triggerGet(uint8_t r, TriggerConfig &out) {
 
 static void triggerSet(uint8_t r, const TriggerConfig &cfg) {
   portENTER_CRITICAL(&canMux);
-  // stan warunku kasujemy tylko, gdy zmienia sie sama ramka warunku (nie WL/WYL ani odwrocenie)
+  // condition state is cleared only when the condition frame itself changes (not ON/OFF or invert)
   const TriggerCondition &oc = trigCfg[r].cond;
   const bool condChanged = oc.canId != cfg.cond.canId || oc.byteIndex != cfg.cond.byteIndex ||
                            oc.mask != cfg.cond.mask || oc.value != cfg.cond.value;
@@ -1144,7 +1153,7 @@ static void triggerSet(uint8_t r, const TriggerConfig &cfg) {
   if (condChanged) memset(&condState[r], 0, sizeof(condState[r]));
   condWasActive[r] = condActive(cfg.cond, condState[r], millis());
   portEXIT_CRITICAL(&canMux);
-  prefsTrig.putBytes(trigKey(r), &cfg, sizeof(cfg));   // przetrwa wylaczenie zasilania
+  prefsTrig.putBytes(trigKey(r), &cfg, sizeof(cfg));   // survives power-off
 }
 
 static void triggersLoad() {
@@ -1160,7 +1169,7 @@ static void triggersLoad() {
         cfg = stored;
       }
     } else if (len == sizeof(TriggerConfigV1)) {
-      // ustawienia z poprzedniej wersji firmware - przenosimy, warunek pusty
+      // settings from the previous firmware version - migrate, empty condition
       TriggerConfigV1 old;
       if (prefsTrig.getBytes(trigKey(r), &old, sizeof(old)) == sizeof(old) &&
           old.version == 1 && old.mode < TRIG_MODE_COUNT && old.action < ACT_COUNT) {
@@ -1181,7 +1190,7 @@ static void triggersLoad() {
   }
 }
 
-/* ===================== ANTYKRADZIEZ: ZAPIS / ODCZYT ===================== */
+/* ===================== ANTI-THEFT: SAVE / LOAD ===================== */
 static void guardLoad() {
   GuardConfig g;
   guardConfigClear(g);
@@ -1200,7 +1209,7 @@ static void guardSet(const GuardConfig &g) {
   portENTER_CRITICAL(&canMux);
   const bool codeChanged = g.canId != guardCfg.canId || g.byteIndex != guardCfg.byteIndex ||
                            g.mask != guardCfg.mask || g.value != guardCfg.value;
-  if (guardActive && g.relay != guardCfg.relay) relayWriteLocked(guardCfg.relay, false);  // stary zwolniony
+  if (guardActive && g.relay != guardCfg.relay) relayWriteLocked(guardCfg.relay, false);  // old one released
   guardCfg = g;
   if (codeChanged) memset(&guardCode, 0, sizeof(guardCode));
   if (guardActive) guardRelayApplyLocked();
@@ -1217,16 +1226,16 @@ static void guardSetUnlocked(bool unlocked) {
   LOGF("ANTYKRADZIEZ: %s\n", unlocked ? "odblokowano" : "zablokowano");
 }
 
-/* ---- Zrodlo paliwa: 0 = domyslne (FUEL_CAN_ID), 1..6 = parametr Live data ---- */
+/* ---- Fuel source: 0 = default (FUEL_CAN_ID), 1..6 = Live data parameter ---- */
 static uint8_t fuelSrc = 0;
 
-/* ===================== LOGI PALIWA ===================== */
+/* ===================== FUEL LOGS ===================== */
 const int MAX_SESSIONS = 50;
 int sessionIndex = 0;
 int browseSession = 0;
 
 struct FuelSessionInfo {
-  int  session = -1;       // ktora sesja jest w cache
+  int  session = -1;       // which session is cached
   bool exists = false;
   bool hasData = false;
   unsigned long firstMs = 0, lastMs = 0;
@@ -1255,8 +1264,8 @@ void startNewSession() {
   createSessionFile(sessionIndex);
 }
 
-// Jedno przejscie po pliku: pierwszy i ostatni wpis. Wynik trzymany w cache,
-// zeby ekran sesji nie czytal pliku przy kazdym odswiezeniu.
+// Single pass over the file: first and last entry. Result is cached,
+// so the session screen does not read the file on every refresh.
 static const FuelSessionInfo &fuelSessionInfo(int idx) {
   if (fuelCache.session == idx) return fuelCache;
 
@@ -1297,21 +1306,21 @@ void deleteAllFuelLogs() {
   createSessionFile(sessionIndex);
 }
 
-// Eksport logow paliwa na Serial jako jeden plik CSV:
+// Export fuel logs to Serial as a single CSV file:
 //   #BEGIN fuel_export.csv
 //   session,time_ms,fuel_percent
 //   12,60000,48.6
 //   ...
 //   #END fuel_export.csv rows=N
-// Linie z '#' to znaczniki - wszystko pomiedzy nimi mozna zapisac wprost jako .csv.
-// onlySession < 0 = wszystkie sesje, od najstarszej. Zwraca liczbe wierszy danych.
+// Lines starting with '#' are markers - everything between them can be saved directly as .csv.
+// onlySession < 0 = all sessions, oldest first. Returns the number of data rows.
 static uint32_t fuelExportToSerial(int onlySession) {
   uint32_t rows = 0;
   Serial.println("#BEGIN fuel_export.csv");
   Serial.println("session,time_ms,fuel_percent");
 
   for (int k = 1; k <= MAX_SESSIONS; k++) {
-    const int idx = (sessionIndex + k) % MAX_SESSIONS;   // biezaca sesja wypada na koncu
+    const int idx = (sessionIndex + k) % MAX_SESSIONS;   // current session comes last
     if (onlySession >= 0 && idx != onlySession) continue;
 
     String fname = getSessionFileName(idx);
@@ -1334,7 +1343,7 @@ static uint32_t fuelExportToSerial(int onlySession) {
   Serial.print("#END fuel_export.csv rows=");
   Serial.println(rows);
 
-  // alarmy paliwa (tryb Antykradziez) - osobny plik CSV
+  // fuel alarms (Anti-theft mode) - separate CSV file
   if (onlySession < 0 && LittleFS.exists("/alarms.csv")) {
     File f = LittleFS.open("/alarms.csv", "r");
     if (f) {
@@ -1355,7 +1364,7 @@ static uint32_t fuelExportToSerial(int onlySession) {
   return rows;
 }
 
-/* ---- Parametry Live data (zapis w NVS) ---- */
+/* ---- Live data parameters (stored in NVS) ---- */
 static LiveSignal liveSig[LIVE_SIGNALS];
 
 static void liveKey(char *key, int i) { key[0] = 's'; key[1] = (char)('1' + i); key[2] = 0; }
@@ -1373,7 +1382,7 @@ static void liveLoad() {
   }
 }
 
-// Kopiuje wybrany parametr Live data jako zrodlo paliwa (canTask czyta tylko kopie).
+// Copies the selected Live data parameter as the fuel source (canTask reads only the copy).
 static void fuelSigApply() {
   LiveSignal sg;
   memset(&sg, 0, sizeof(sg));
@@ -1399,6 +1408,7 @@ static void printHelp() {
   Serial.println("Polecenia (zakoncz Enterem):");
   Serial.println("  export  - logi paliwa jako CSV");
   Serial.println("  can     - stan CAN");
+  Serial.println("  ver     - wersja firmware");
   Serial.println("  sigs    - lista parametrow Live data");
   Serial.println("  sig <1-6> <nazwa> <id hex> <bajt> <1|2> <le|be|les|bes> <skala> <offset> <jedn> [miejsca po przecinku]");
   Serial.println("          np. sig 1 RPM 0F3 4 2 le 0.25 0 rpm 0");
@@ -1408,8 +1418,8 @@ static void printHelp() {
 }
 
 /* ---- SLCAN ---- */
-static int8_t slcanPendingRate = -1;   // ustawione przez Sx, uzyte przy otwarciu
-static int8_t slcanSavedRate = -1;     // predkosc urzadzenia sprzed otwarcia
+static int8_t slcanPendingRate = -1;   // set by Sx, used on open
+static int8_t slcanSavedRate = -1;     // device bitrate before opening
 
 static int rateIndexForBps(uint32_t bps) {
   for (uint8_t i = 0; i < CAN_RATE_COUNT; i++) if (CAN_RATES[i].bps == bps) return i;
@@ -1425,7 +1435,7 @@ static void slcanClose() {
   slcanOpen = false;
   if (slcanSavedRate >= 0 && slcanSavedRate != canRateIdx) canRateIdx = slcanSavedRate;
   slcanSavedRate = -1;
-  canReinitRequest = true;   // przywraca ustawienia ACK i predkosci urzadzenia
+  canReinitRequest = true;   // restores the device ACK and bitrate settings
 }
 
 static void slcanCommand(const char *c) {
@@ -1439,7 +1449,7 @@ static void slcanCommand(const char *c) {
     }
     case 'O':
     case 'L':
-      if (slcanOpen || !canWantOn) { slcanError(); return; }   // CAN wylaczony w urzadzeniu
+      if (slcanOpen || !canWantOn) { slcanError(); return; }   // CAN disabled in the device
       portENTER_CRITICAL(&canMux);
       slcanRxHead = slcanRxTail = 0;
       slcanTxHead = slcanTxTail = 0;
@@ -1465,11 +1475,11 @@ static void slcanCommand(const char *c) {
       slcanOk();
       return;
     case 'M': case 'm': case 'X': case 'W': case 'Q': case 'U':
-      slcanOk();               // filtry/opcje - przyjmujemy, nie zmieniaja pracy
+      slcanOk();               // filters/options - accepted, they do not change operation
       return;
     case 't':
     case 'T': {
-      // nadawanie tylko z wlaczonym ACK i otwarciem przez O (nie L)
+      // transmit only with ACK enabled and opened with O (not L)
       SlcanFrame f;
       if (!slcanOpen || slcanListen || !canAck || !slcanParseTx(c, f.id, f.len, f.data)) { slcanError(); return; }
       bool ok = false;
@@ -1487,8 +1497,8 @@ static void slcanCommand(const char *c) {
   }
 }
 
-// Wysyla odebrane ramki do hosta. Pisze tylko tyle, ile zmiesci bufor portu,
-// zeby nie blokowac menu; reszta czeka w kolejce (256 ramek).
+// Sends received frames to the host. Writes only as much as the port buffer can hold,
+// so as not to block the menu; the rest waits in the queue (256 frames).
 static void slcanService() {
   if (!slcanOpen) return;
   char line[32];
@@ -1505,8 +1515,8 @@ static void slcanService() {
   }
 }
 
-// Polecenia z portu szeregowego (zakonczone CR lub LF): tekstowe (export, can, sig...)
-// oraz SLCAN dla przejsciowki USB-CAN.
+// Serial port commands (terminated with CR or LF): text (export, can, sig...)
+// and SLCAN for the USB-CAN adapter.
 static void serialService() {
   static char buf[96];
   static uint8_t n = 0;
@@ -1526,6 +1536,7 @@ static void serialService() {
       if (strcasecmp(buf, "export") == 0) { fuelExportToSerial(-1); continue; }
       if (strcasecmp(buf, "can") == 0)    { canDiagPrint(); continue; }
       if (strcasecmp(buf, "help") == 0)   { printHelp(); continue; }
+      if (strcasecmp(buf, "ver") == 0)    { Serial.println("NODOv1 v" FW_VERSION); continue; }
       if (strcasecmp(buf, "sigs") == 0)   { for (int i = 0; i < LIVE_SIGNALS; i++) livePrint(i); continue; }
       if (strncmp(buf, "sig ", 4) == 0) {
         LiveSignal sg;
@@ -1537,7 +1548,7 @@ static void serialService() {
         liveKey(key, slot);
         if (del) prefsLive.remove(key);
         else prefsLive.putBytes(key, &sg, sizeof(sg));
-        if (slot == fuelSrc - 1) fuelSigApply();   // zmieniony parametr jest zrodlem paliwa
+        if (slot == fuelSrc - 1) fuelSigApply();   // the changed parameter is the fuel source
         livePrint(slot);
         continue;
       }
@@ -1546,7 +1557,7 @@ static void serialService() {
   }
 }
 
-// Aktualny poziom paliwa. false = brak swiezej ramki (np. zaplon wylaczony).
+// Current fuel level. false = no fresh frame (e.g. ignition off).
 static bool fuelRead(uint32_t now, float &out) {
   portENTER_CRITICAL(&canMux);
   const bool valid = fuelValid && (uint32_t)(now - fuelLastMs) <= FUEL_STALE_MS;
@@ -1561,7 +1572,7 @@ static void fuelLogService(uint32_t now) {
   lastFuelLog = now;
 
   float fuel;
-  if (!fuelRead(now, fuel)) return;   // bez swiezej ramki nie zapisujemy starych wartosci
+  if (!fuelRead(now, fuel)) return;   // without a fresh frame we do not save stale values
 
   File f = LittleFS.open(getSessionFileName(sessionIndex).c_str(), "a");
   if (f) {
@@ -1575,17 +1586,17 @@ static void fuelLogService(uint32_t now) {
   }
 }
 
-/* ===================== ANTYKRADZIEZ: SERWIS ===================== */
+/* ===================== ANTI-THEFT: SERVICE ===================== */
 enum { FUEL_ALARM_STOP = 0, FUEL_ALARM_LIVE };
 
 struct FuelAlarm {
-  bool    pending;     // czeka na potwierdzenie na ekranie
-  uint8_t type;        // FUEL_ALARM_STOP = ubylo w czasie postoju, FUEL_ALARM_LIVE = w czasie pracy
+  bool    pending;     // waiting for confirmation on screen
+  uint8_t type;        // FUEL_ALARM_STOP = lost while parked, FUEL_ALARM_LIVE = while running
   float   before, after;
 };
 static FuelAlarm fuelAlarm;
 static FuelWatch fuelWatch;
-static float     fuelRef = 0;          // ostatni znany poziom (w NVS przetrwa wylaczenie zasilania)
+static float     fuelRef = 0;          // last known level (in NVS, survives power-off)
 static bool      fuelRefValid = false;
 static float     fuelRefSaved = 0;
 static uint32_t  fuelRefSavedMs = 0;
@@ -1620,9 +1631,9 @@ static void fuelAlarmRaise(uint8_t type, float before, float after, uint32_t now
   }
 }
 
-// Spadek paliwa: (1) po postoju - porownanie z ostatnim znanym poziomem (takze po
-// wylaczeniu zasilania), (2) w czasie pracy - spadek w oknie 10 minut.
-// Alarm tylko w trybie Antykradziez; poziom jest sledzony zawsze.
+// Fuel drop: (1) after parking - compared with the last known level (also after
+// power-off), (2) while running - drop within a 10-minute window.
+// Alarm only in Anti-theft mode; the level is always tracked.
 static void fuelGuardService(uint32_t now) {
   static bool     wasValid = false;
   static bool     checked = false;
@@ -1631,7 +1642,7 @@ static void fuelGuardService(uint32_t now) {
 
   float v;
   if (!fuelRead(now, v)) {
-    if (wasValid) {                 // postoj: zapamietaj ostatni poziom
+    if (wasValid) {                 // parked: remember the last level
       fuelRefSave(now, true);
       fuelWatchReset(fuelWatch);
     }
@@ -1643,7 +1654,7 @@ static void fuelGuardService(uint32_t now) {
 
   const float thr = (currentMode == MODE_GUARD) ? (float)guardCfg.fuelThr : 0.0f;
   if (!checked) {
-    if (now - validSince < FUEL_SETTLE_MS) return;   // wskazanie po wybudzeniu jeszcze sie ustala
+    if (now - validSince < FUEL_SETTLE_MS) return;   // reading after wake-up is still settling
     checked = true;
     if (thr > 0 && fuelRefValid && fuelRef - v >= thr) fuelAlarmRaise(FUEL_ALARM_STOP, fuelRef, v, now);
     fuelWatchReset(fuelWatch);
@@ -1659,7 +1670,7 @@ static void fuelGuardService(uint32_t now) {
   fuelRefSave(now, false);
 }
 
-// Kod z przycisku odblokowuje; cisza na CAN (postoj) blokuje ponownie.
+// The button code unlocks; CAN silence (parked) locks again.
 static void guardService(uint32_t now) {
   portENTER_CRITICAL(&canMux);
   const bool codeOk = guardCodeService(guardCfg, guardCode, now);
@@ -1684,28 +1695,28 @@ void ledSet(uint8_t color) {
   digitalWrite(LED_B, (color == LED_BLUE || color == LED_WHITE || color == LED_CYAN) ? HIGH : LOW);
 }
 
-static int8_t finderLed = -1;   // kolor podpowiedzi w czasie nauki (-1 = brak)
+static int8_t finderLed = -1;   // hint color during learning (-1 = none)
 
 void updateLedMode() {
-  if (finderLed >= 0) { ledSet((uint8_t)finderLed); return; }   // podpowiedz w czasie nauki
+  if (finderLed >= 0) { ledSet((uint8_t)finderLed); return; }   // hint during learning
   const uint32_t ms = millis();
-  if (fuelAlarm.pending) { ledSet((ms / 200) & 1 ? LED_RED : LED_OFF); return; }   // alarm paliwa
+  if (fuelAlarm.pending) { ledSet((ms / 200) & 1 ? LED_RED : LED_OFF); return; }   // fuel alarm
   uint8_t base = LED_GREEN;
   if (currentMode == MODE_LISTEN) base = LED_BLUE;
-  else if (currentMode == MODE_GUARD)   // zablokowany: krotki czerwony blysk co 2 s jak immobilizer
+  else if (currentMode == MODE_GUARD)   // locked: short red blink every 2 s like an immobilizer
     base = guardUnlocked ? LED_CYAN : ((ms % 2000) < 120 ? LED_RED : LED_OFF);
 
-  // blad CAN = miganie na zolto
+  // CAN error = blinking yellow
   if (canError && ((millis() / 500) & 1)) base = LED_YELLOW;
   ledSet(base);
 }
 
-/* ===================== PRZYCISKI ===================== */
+/* ===================== BUTTONS ===================== */
 struct Button {
   uint8_t  pin;
-  bool     stable;      // stan po odfiltrowaniu drgan
+  bool     stable;      // debounced state
   bool     lastRaw;
-  bool     pressedEvt;  // jednorazowe zdarzenie: wcisnieto
+  bool     pressedEvt;  // one-shot event: pressed
   bool     longFired;
   uint32_t lastChange;
   uint32_t pressedAt;
@@ -1732,9 +1743,9 @@ static void buttonUpdate(Button &b, uint32_t now) {
   }
 }
 
-// zdarzenia biezacego obiegu loop()
+// events of the current loop() pass
 static bool evUp, evDown, evOk, evOkLong, evBack;
-static bool uiWaitRelease = false;   // ignoruj przyciski, az wszystkie zostana puszczone
+static bool uiWaitRelease = false;   // ignore buttons until all are released
 
 static bool anyButtonHeld() { return btnUp.stable || btnDown.stable || btnOk.stable; }
 
@@ -1759,7 +1770,7 @@ static void readButtons(uint32_t now) {
     evOkLong = true;
   }
 
-  // LEWY + PRAWY jednoczesnie = powrot
+  // LEFT + RIGHT together = back
   if (btnUp.stable && btnDown.stable) {
     evBack = true;
     evUp = evDown = false;
@@ -1767,8 +1778,8 @@ static void readButtons(uint32_t now) {
   }
 }
 
-/* ===================== JEZYK ===================== */
-// 0 = polski, 1 = angielski. Teksty bez polskich znakow (font OLED ich nie ma).
+/* ===================== LANGUAGE ===================== */
+// 0 = Polish, 1 = English. Texts without Polish diacritics (the OLED font lacks them).
 static uint8_t uiLang = 0;
 #define L(pl, en) (uiLang ? (en) : (pl))
 
@@ -1803,19 +1814,19 @@ enum MenuState {
 
 static MenuState menuState = MENU_MAIN;
 static int  menuIndex = 0;
-static bool drawNow = false;    // w tym obiegu wolno rysowac
-static bool uiDirty = true;     // wymus rysowanie w nastepnym obiegu
+static bool drawNow = false;    // drawing allowed in this pass
+static bool uiDirty = true;     // force drawing in the next pass
 
-static int      listOffset = 0;         // przewijanie listy ID
-static uint32_t selectedCanId = 0;      // ID w monitorze
-static int      byteCursorIndex = 0;    // wybrany bajt
+static int      listOffset = 0;         // ID list scrolling
+static uint32_t selectedCanId = 0;      // ID in the monitor
+static int      byteCursorIndex = 0;    // selected byte
 static int      byteScrollOffset = 0;
 static bool     learnWaitRelease = false;
-static uint8_t  trigRelay = 0;          // edytowany wyzwalacz
-static uint8_t  finderTarget = 0;       // nauka: 0 = przycisk (Wyjscia), 1 = warunek trigRelay, 2 = kod antykradziezowy
+static uint8_t  trigRelay = 0;          // trigger being edited
+static uint8_t  finderTarget = 0;       // learning: 0 = button (Outputs), 1 = trigRelay condition, 2 = anti-theft code
 static const int VISIBLE_ROWS = 5;
 
-static int listTop = 0;   // pierwszy widoczny wiersz przewijanej listy
+static int listTop = 0;   // first visible row of a scrolling list
 
 static void gotoMenu(MenuState s, int idx = 0) {
   menuState = s;
@@ -1824,9 +1835,9 @@ static void gotoMenu(MenuState s, int idx = 0) {
   uiDirty = true;
 }
 
-static bool     finderNew = false;      // nowa nauka - ekran zaczyna odliczanie tla od zera
+static bool     finderNew = false;      // new learning - screen restarts the baseline countdown from zero
 
-// Jedyne wejscie w nauke (szukanie przycisku / warunku / kodu).
+// The only entry point to learning (button / condition / code search).
 static void finderOpen(uint8_t target) {
   portENTER_CRITICAL(&canMux);
   finderStart(finder);
@@ -1837,7 +1848,7 @@ static void finderOpen(uint8_t target) {
   gotoMenu(MENU_FINDER);
 }
 
-// Przewijana lista: `rows` wierszy od wysokosci y. Kursor zawsze widoczny.
+// Scrolling list: `rows` rows starting at height y. Cursor always visible.
 static void drawListAt(int y, int rows, const char *const *items, int count) {
   if (menuIndex < listTop) listTop = menuIndex;
   if (menuIndex >= listTop + rows) listTop = menuIndex - rows + 1;
@@ -1885,7 +1896,7 @@ static void drawBar(int y, int h, float percent) {
   display.fillRect(10, y, w, h, SSD1306_WHITE);
 }
 
-/* ---- kopie danych CAN dla ekranu ---- */
+/* ---- copies of CAN data for the screen ---- */
 static uint16_t canCount() {
   portENTER_CRITICAL(&canMux);
   const uint16_t n = canIdCount;
@@ -1922,7 +1933,7 @@ static void learnCancel() {
   portEXIT_CRITICAL(&canMux);
 }
 
-/* ---- nazwy do menu wyzwalacza ---- */
+/* ---- names for the trigger menu ---- */
 static const char *trigModeName(uint8_t m) {
   switch (m) {
     case TRIG_RISE:        return L("ZBOCZE +", "EDGE +");
@@ -1951,14 +1962,14 @@ static uint16_t nextPulseMs(uint16_t cur) {
   return steps[0];
 }
 
-/* ===================== EKRANY ===================== */
+/* ===================== SCREENS ===================== */
 static void screenMain() {
   const char *const items[] = {L("Tryb pracy", "Work mode"), L("Antykradziez", "Anti-theft"), L("Logi", "Logs"),
                                L("Wyjscia", "Outputs"), L("Ustawienia", "Settings")};
   menuNav(5);
   if (evOk) {
     static const MenuState target[] = {MENU_MODE, MENU_GUARD, MENU_LOGI, MENU_OUTPUTS, MENU_SETTINGS};
-    // w Trybie pracy kursor startuje na aktualnie wybranym trybie
+    // in Work mode the cursor starts on the currently selected mode
     gotoMenu(target[menuIndex], target[menuIndex] == MENU_MODE ? (int)currentMode : 0);
     return;
   }
@@ -1967,8 +1978,8 @@ static void screenMain() {
   drawMenu(title, items, 5);
 }
 
-/* ---- Antykradziez ---- */
-static const char *guardMsg = nullptr;   // krotki komunikat w linii stanu
+/* ---- Anti-theft ---- */
+static const char *guardMsg = nullptr;   // short message in the status line
 static uint32_t    guardMsgMs = 0;
 
 static void guardNote(const char *msg) { guardMsg = msg; guardMsgMs = millis(); uiDirty = true; }
@@ -2061,7 +2072,7 @@ static void screenMode() {
   if (evOk) {
     if (menuIndex == 3) { gotoMenu(MENU_MAIN); return; }
     if (menuIndex == MODE_GUARD && guardCfg.mask == 0) {
-      // bez nauczonego kodu blokady nie dalo by sie zdjac przyciskiem w pojezdzie
+      // without a learned code the immobilizer could not be released with the in-car button
       guardNote(L("Najpierw naucz kod", "Learn the code first"));
       gotoMenu(MENU_GUARD, 1);
       return;
@@ -2072,7 +2083,7 @@ static void screenMode() {
   }
   const char *title = currentMode == MODE_ACTIVE ? L("TRYB: AKTYWNY", "MODE: ACTIVE")
                     : currentMode == MODE_LISTEN ? L("TRYB: NASLUCH", "MODE: LISTEN") : L("TRYB: ANTYKRADZIEZ", "MODE: ANTI-THEFT");
-  // gwiazdka przy trybie, ktory jest teraz wlaczony
+  // asterisk next to the currently active mode
   const char *items[] = {
     currentMode == MODE_ACTIVE ? L("Aktywny *", "Active *")         : L("Aktywny", "Active"),
     currentMode == MODE_LISTEN ? L("Nasluch *", "Listen *")         : L("Nasluch", "Listen"),
@@ -2095,7 +2106,7 @@ static void screenLogi() {
   drawMenu(L("LOGI", "LOGS"), items, 4);
 }
 
-// Parametry auta wyliczane z ostatnich ramek (definicje: polecenie "sig" na Serial).
+// Vehicle parameters computed from the latest frames (definitions: "sig" command on Serial).
 static void screenLive() {
   if (evOk || evUp || evDown || evBack) { gotoMenu(MENU_LOGI, 1); return; }
   if (!drawNow) return;
@@ -2168,10 +2179,10 @@ static void screenCanLive() {
   else if (!canWantOn)     display.println(L("WYLACZONY", "DISABLED"));
   else if (!canRunning)    display.println(L("BRAK UKLADU", "NO CHIP"));
   else if (canError)       display.println(L("BLAD MAGISTR.", "BUS ERROR"));
-  else if (canOverflow)    display.println("OK (OVF)");   // od startu CAN zgubiono ramki
+  else if (canOverflow)    display.println("OK (OVF)");   // frames lost since CAN start
   else                     display.println("OK");
-  // surowy stan ukladu: tryb (3 = nasluch, 0 = normalny, 4 = konfiguracja),
-  // flagi bledow, poziom pinu INT (0 = uklad ma ramki do odczytu)
+  // raw chip state: mode (3 = listen-only, 0 = normal, 4 = configuration),
+  // error flags, INT pin level (0 = chip has frames to read)
   snprintf(line, sizeof(line), L("tryb%u bl%02X INT%d", "mode%u err%02X INT%d"), (unsigned)canChipMode, (unsigned)canErrFlags, digitalRead(CAN_INT));
   display.println(line);
   display.println(L("OK = Lista ID", "OK = ID list"));
@@ -2239,7 +2250,7 @@ static void screenCanMonitor() {
     if (byteCursorIndex >= byteScrollOffset + VISIBLE_ROWS)
       byteScrollOffset = byteCursorIndex - VISIBLE_ROWS + 1;
 
-    // przytrzymanie OK = uczenie na wybranym bajcie
+    // holding OK = learning on the selected byte
     if (evOkLong) {
       learnWaitRelease = true;
       gotoMenu(MENU_LEARN);
@@ -2265,7 +2276,7 @@ static void screenCanMonitor() {
   } else {
     const int end = min((int)len, byteScrollOffset + VISIBLE_ROWS);
     for (int i = byteScrollOffset; i < end; i++) {
-      display.setCursor(0, 10 + (i - byteScrollOffset) * 9);   // pod naglowkiem
+      display.setCursor(0, 10 + (i - byteScrollOffset) * 9);   // below the header
       char line[32];
       char bits[9];
       for (int b = 0; b < 8; b++) bits[b] = (data[i] & (0x80 >> b)) ? '1' : '0';
@@ -2280,7 +2291,7 @@ static void screenCanMonitor() {
 }
 
 static void screenLearn() {
-  // 1) czekamy az uzytkownik pusci OK po przytrzymaniu
+  // 1) wait until the user releases OK after holding
   if (learnWaitRelease) {
     if (!anyButtonHeld()) {
       learnWaitRelease = false;
@@ -2293,7 +2304,7 @@ static void screenLearn() {
       LOGF("LEARN: start\n");
     }
   } else {
-    // 2) uzbrojone: canTask lapie pierwsza zmiane bajtu
+    // 2) armed: canTask catches the first byte change
     portENTER_CRITICAL(&canMux);
     const uint8_t phase = learn.phase;
     portEXIT_CRITICAL(&canMux);
@@ -2303,7 +2314,7 @@ static void screenLearn() {
       gotoMenu(MENU_LEARN_ASSIGN);
       return;
     }
-    if (evUp || evDown || evOk) {   // dowolny przycisk = anuluj
+    if (evUp || evDown || evOk) {   // any button = cancel
       learnCancel();
       LOGF("LEARN: anulowano\n");
       gotoMenu(MENU_CAN_MONITOR);
@@ -2332,7 +2343,7 @@ static void screenLearn() {
   display.display();
 }
 
-static bool learnFromFinder = false;   // przypisanie po "Szukaj przycisku" - Anuluj wraca do Wyjsc
+static bool learnFromFinder = false;   // assignment after "Find button" - Cancel returns to Outputs
 
 static void screenLearnAssign() {
   const char *const items[] = {L("Zapisz -> RL1", "Save -> RL1"), L("Zapisz -> RL2", "Save -> RL2"),
@@ -2358,8 +2369,8 @@ static void screenLearnAssign() {
                     menuIndex + 1, (unsigned long)cfg.canId, cfg.byteIndex, cfg.mask, cfg.value);
       trigRelay = menuIndex;
       learnCancel();
-      gotoMenu(MENU_TRIGGER);     // od razu mozna dobrac tryb i akcje
-    } else if (menuIndex == NUM_RELAYS) {   // kod antykradziezowy
+      gotoMenu(MENU_TRIGGER);     // mode and action can be chosen right away
+    } else if (menuIndex == NUM_RELAYS) {   // anti-theft code
       GuardConfig g;
       portENTER_CRITICAL(&canMux);
       g = guardCfg;
@@ -2393,7 +2404,7 @@ static void screenLearnAssign() {
   display.println(ls.byteIndex);
   snprintf(line, sizeof(line), L("maska %02X wart %02X", "mask %02X val %02X"), ls.mask, ls.value);
   display.println(line);
-  // podglad na zywo - wcisnij przycisk przed zapisem i sprawdz, czy to ten
+  // live preview - press the button before saving and check it is the right one
   {
     uint8_t len = 0;
     uint8_t data[64];
@@ -2409,17 +2420,17 @@ static void screenLearnAssign() {
   display.display();
 }
 
-#define FINDER_BASELINE_MS  10000UL  // nauka tla - nic nie ruszac
-// Okna "wcisnij i trzymaj" / "pusc" maja losowa dlugosc (patrz opis silnika nauki).
+#define FINDER_BASELINE_MS  10000UL  // baseline learning - do not touch anything
+// "Press and hold" / "release" windows have random length (see learning engine description).
 #define FINDER_BTN_HOLD_MIN 2000UL
 #define FINDER_BTN_HOLD_MAX 4500UL
 #define FINDER_BTN_REL_MIN  2500UL
 #define FINDER_BTN_REL_MAX  4500UL
-#define FINDER_BTN_REACT_MS 1500UL   // na reakcje po poleceniu (wcisniecie i puszczenie)
-#define FINDER_ST_HOLD_MIN  4000UL   // to samo dla stanu (np. tryb Sport)
+#define FINDER_BTN_REACT_MS 1500UL   // reaction time after the prompt (press and release)
+#define FINDER_ST_HOLD_MIN  4000UL   // same for a state (e.g. Sport mode)
 #define FINDER_ST_HOLD_MAX  7000UL
 #define FINDER_ST_REACT_MS  2500UL
-#define FINDER_LATE_MS      700UL    // koncowka okna: przycisk / stan musi nadal trwac
+#define FINDER_LATE_MS      700UL    // end of window: button / state must still be active
 
 static void finderExit() {
   if (finderTarget == 1) gotoMenu(MENU_CONDITION, 0);
@@ -2431,11 +2442,11 @@ static uint32_t finderRandom(uint32_t lo, uint32_t hi) { return lo + esp_random(
 
 static void screenFinder() {
   static bool failed = false;
-  static uint32_t baseStart = 0;     // poczatek nauki tla
-  static uint32_t winStart = 0;      // poczatek biezacego okna
+  static uint32_t baseStart = 0;     // start of baseline learning
+  static uint32_t winStart = 0;      // start of the current window
   static uint32_t winLen = 0;
-  static uint8_t  win = 0;           // numer okna 0..N-1
-  static bool     press = true;      // okno "wcisnij" / "pusc"
+  static uint8_t  win = 0;           // window number 0..N-1
+  static bool     press = true;      // "press" / "release" window
   static uint8_t  lastPhase = FIND_IDLE;
   const uint32_t now = millis();
   const bool stateMode = (finderTarget == 1);
@@ -2446,7 +2457,7 @@ static void screenFinder() {
   const uint16_t ids = finder.n;
   portEXIT_CRITICAL(&canMux);
 
-  if (finderNew || (phase == FIND_BASELINE && lastPhase != FIND_BASELINE)) {   // nowa nauka
+  if (finderNew || (phase == FIND_BASELINE && lastPhase != FIND_BASELINE)) {   // new learning
     finderNew = false;
     failed = false;
     baseStart = now;
@@ -2457,7 +2468,7 @@ static void screenFinder() {
     finderLed = -1;
     if (evOk || evUp || evDown || evBack) { failed = false; lastPhase = FIND_IDLE; finderExit(); return; }
   } else {
-    if (evBack) {                               // L+P = anuluj
+    if (evBack) {                               // L+R = cancel
       portENTER_CRITICAL(&canMux);
       finder.phase = FIND_IDLE;
       portEXIT_CRITICAL(&canMux);
@@ -2483,7 +2494,7 @@ static void screenFinder() {
       }
     } else if (phase == FIND_PRESS) {
       const uint32_t t = now - winStart;
-      if (t >= winLen) {                         // koniec okna -> nastepne
+      if (t >= winLen) {                         // end of window -> next
         if (press) {
           press = false;
           winLen = stateMode ? finderRandom(FINDER_ST_HOLD_MIN, FINDER_ST_HOLD_MAX)
@@ -2493,7 +2504,7 @@ static void screenFinder() {
           press = true;
           winLen = stateMode ? finderRandom(FINDER_ST_HOLD_MIN, FINDER_ST_HOLD_MAX)
                              : finderRandom(FINDER_BTN_HOLD_MIN, FINDER_BTN_HOLD_MAX);
-        } else {                                 // ostatnie okno "pusc" minelo -> wynik
+        } else {                                 // last "release" window passed -> result
           portENTER_CRITICAL(&canMux);
           const FinderResult r = finderEvaluate(finder);
           finder.phase = FIND_IDLE;
@@ -2552,9 +2563,9 @@ static void screenFinder() {
         const uint32_t tw = now - winStart;
         portENTER_CRITICAL(&canMux);
         finderSetWindow(finder, win, press,
-                        press && tw < react,                         // wolno zaczac odchylenie
-                        press && tw + FINDER_LATE_MS >= winLen,       // musi jeszcze trwac
-                        !press && tw >= react);                       // po czasie na puszczenie
+                        press && tw < react,                         // deviation may start
+                        press && tw + FINDER_LATE_MS >= winLen,       // must still last
+                        !press && tw >= react);                       // after the release time
         portEXIT_CRITICAL(&canMux);
         finderLed = press ? LED_WHITE : LED_OFF;
       }
@@ -2610,7 +2621,7 @@ static void screenFinder() {
 }
 
 static void screenFuel() {
-  static long exportedRows = -1;    // wynik ostatniego eksportu, -1 = jeszcze nie bylo
+  static long exportedRows = -1;    // result of the last export, -1 = none yet
   menuNav(6);
 
   if (evOk) {
@@ -2706,7 +2717,7 @@ static void screenFuelSessions() {
 }
 
 static void screenFuelView() {
-  if (evOk) {    // OK = eksport na Serial i powrot
+  if (evOk) {    // OK = export to Serial and go back
     fuelExportToSerial(browseSession);
     gotoMenu(MENU_LOGI_FUEL_SESSIONS);
     return;
@@ -2740,7 +2751,7 @@ static void screenOutputs() {
   menuNav(6);
   if (evOk) {
     if (menuIndex < NUM_RELAYS) {
-      if (!(guardActive && menuIndex == guardCfg.relay)) relayToggleManual(menuIndex);   // blokady nie da sie obejsc
+      if (!(guardActive && menuIndex == guardCfg.relay)) relayToggleManual(menuIndex);   // the immobilizer cannot be bypassed
     } else if (menuIndex < 2 * NUM_RELAYS) {
       trigRelay = menuIndex - NUM_RELAYS;
       gotoMenu(MENU_TRIGGER);
@@ -2774,7 +2785,7 @@ static void screenTrigger() {
   TriggerConfig cfg;
   triggerGet(trigRelay, cfg);
   const bool learned = cfg.mask != 0;
-  const int count = learned ? 6 : 1;   // bez nauczonej ramki jest tylko "Powrot"
+  const int count = learned ? 6 : 1;   // without a learned frame there is only "Back"
 
   if (menuIndex > count - 1) menuIndex = count - 1;
   menuNav(count);
@@ -2812,7 +2823,7 @@ static void screenTrigger() {
     const char *labels[] = {L("Tryb: ", "Mode: "), L("Akcja: ", "Action: "), L("Impuls: ", "Pulse: "), L("Warunek: ", "Condition: "), L("Usun", "Delete"), L("Powrot", "Back")};
     const char *values[] = {
       trigModeName(cfg.mode),
-      cfg.mode == TRIG_FOLLOW ? "-" : trigActionName(cfg.action),   // STAN nie uzywa akcji
+      cfg.mode == TRIG_FOLLOW ? "-" : trigActionName(cfg.action),   // STATE does not use an action
       pulse,
       cfg.cond.mask == 0 ? L("BRAK >", "NONE >") : (cfg.cond.enabled ? L("WL >", "ON >") : L("WYL >", "OFF >")),
       "", ""
@@ -2838,7 +2849,7 @@ static void screenCondition() {
 
   if (evBack) { gotoMenu(MENU_TRIGGER, 3); return; }
   if (evOk) {
-    const int item = learned ? menuIndex : (menuIndex == 0 ? 2 : 4);   // mapowanie na pelna liste
+    const int item = learned ? menuIndex : (menuIndex == 0 ? 2 : 4);   // mapping to the full list
     switch (item) {
       case 0: c.enabled = !c.enabled; triggerSet(trigRelay, cfg); break;
       case 1: c.invert = !c.invert; triggerSet(trigRelay, cfg); break;
@@ -2892,7 +2903,7 @@ static void screenCondition() {
 }
 
 static void screenSettings() {
-  // "Jezyk / Language" zawsze w obu jezykach - latwo trafic, gdy ustawiony jest obcy
+  // "Jezyk / Language" always in both languages - easy to find when a foreign one is set
   const char *const items[] = {"Bluetooth", L("Ekran", "Display"), "CAN", "Info", "Reset",
                                "Jezyk / Language", L("Powrot", "Back")};
   menuNav(7);
@@ -2902,8 +2913,8 @@ static void screenSettings() {
       case 1: gotoMenu(MENU_SCREEN_SETTINGS); break;
       case 2: gotoMenu(MENU_CAN_SETTINGS); break;
       case 3: gotoMenu(MENU_INFO); break;
-      case 4: gotoMenu(MENU_RESET_CONFIRM, 1); break;   // kursor domyslnie na "NIE"
-      case 5: gotoMenu(MENU_LANG, uiLang); break;       // kursor na aktualnym jezyku
+      case 4: gotoMenu(MENU_RESET_CONFIRM, 1); break;   // cursor defaults to "NO"
+      case 5: gotoMenu(MENU_LANG, uiLang); break;       // cursor on the current language
       default: gotoMenu(MENU_MAIN, 4); break;
     }
     return;
@@ -2968,7 +2979,7 @@ static void screenScreenSettings() {
 }
 
 static void screenCanSettings() {
-  static bool autoPending = false;   // czekamy na wynik autodetekcji, zeby go zapisac
+  static bool autoPending = false;   // waiting for the autodetect result to save it
 
   if (autoPending && !canAutoRunning && !canAutoRequest) {
     autoPending = false;
@@ -2981,7 +2992,7 @@ static void screenCanSettings() {
     if (menuIndex == 0) {
       canEnabled = !canEnabled;
       prefsSettings.putBool("can", canEnabled);
-      applyWorkMode();   // ponowne wlaczenie od razu inicjalizuje kontroler
+      applyWorkMode();   // re-enabling initializes the controller right away
     } else if (menuIndex == 1) {
       canRateIdx = (canRateIdx + 1) % CAN_RATE_COUNT;
       prefsSettings.putUChar("canRate", canRateIdx);
@@ -3059,14 +3070,14 @@ static void screenResetConfirm() {
 }
 
 /* ===================== SETUP ===================== */
-// Etap startu na Serial - gdyby start gdzies utknal, widac na czym.
+// Startup stage on Serial - if startup hangs somewhere, you can see where.
 static void bootStage(const char *txt) {
   Serial.print("START: ");
   Serial.println(txt);
 }
 
 void setup() {
-  // Przekazniki jako pierwsze - zeby nie "wisialy" w trakcie startu.
+  // Relays first - so they do not "float" during startup.
   for (uint8_t i = 0; i < NUM_RELAYS; i++) {
     pinMode(relayPins[i], OUTPUT);
     digitalWrite(relayPins[i], LOW);
@@ -3078,15 +3089,15 @@ void setup() {
   pinMode(LED_R, OUTPUT);
   pinMode(LED_G, OUTPUT);
   pinMode(LED_B, OUTPUT);
-  ledSet(LED_WHITE);              // pierwszy znak zycia
+  ledSet(LED_WHITE);              // first sign of life
 
   Serial.begin(115200);
   Serial.println();
-  Serial.println("NODOv1 START");
+  Serial.println("NODOv1 START, firmware v" FW_VERSION);
   Serial.print("Reset reason: ");
   Serial.println((int)esp_reset_reason());
 
-  // ---- ekran ----
+  // ---- display ----
   Wire.begin(9, 8);
   if (!display.begin(SSD1306_SWITCHCAPVCC, 0x3C)) Serial.println("OLED: brak odpowiedzi");
   display.setRotation(2);
@@ -3097,7 +3108,7 @@ void setup() {
   display.println("NODOv1");
   display.display();
 
-  // ---- ustawienia ----
+  // ---- settings ----
   bootStage("ustawienia");
   prefsSettings.begin("settings", false);
   screenSaverEnabled = prefsSettings.getBool("screenSaver", false);
@@ -3108,8 +3119,8 @@ void setup() {
   canRateIdx         = rate < CAN_RATE_COUNT ? rate : CAN_RATE_DEFAULT;
   canAck             = prefsSettings.getBool("canAck", CAN_ACK_DEFAULT);
   uiLang             = prefsSettings.getUChar("lang", 0) ? 1 : 0;
-  // "wmode" od wersji z trybem Antykradziez. Stary klucz "workMode": 2 oznaczalo
-  // "Nieaktywny" (usuniety) - takie urzadzenie startuje w trybie Aktywny, nie w blokadzie.
+  // "wmode" since the version with Anti-theft mode. Old key "workMode": 2 meant
+  // "Inactive" (removed) - such a device starts in Active mode, not locked.
   uint8_t m;
   if (prefsSettings.isKey("wmode")) {
     m = prefsSettings.getUChar("wmode", (uint8_t)MODE_ACTIVE);
@@ -3128,10 +3139,10 @@ void setup() {
   prefsTrig.begin("triggers", false);
   triggersLoad();
   guardLoad();
-  if (currentMode == MODE_GUARD && guardCfg.mask == 0) currentMode = MODE_ACTIVE;   // kod skasowany
+  if (currentMode == MODE_GUARD && guardCfg.mask == 0) currentMode = MODE_ACTIVE;   // code erased
   learn.phase = LEARN_IDLE;
 
-  // ---- CAN: osobne zadanie, niezalezne od ekranu ----
+  // ---- CAN: separate task, independent of the display ----
   bootStage("CAN");
   pinMode(CAN_STANDBY, OUTPUT);
   digitalWrite(CAN_STANDBY, HIGH);
@@ -3143,7 +3154,7 @@ void setup() {
   xTaskCreatePinnedToCore(canTask, "can", 6144, nullptr, 5, &canTaskHandle, 0);
   applyWorkMode();
 
-  // ---- pliki ----
+  // ---- files ----
   bootStage("pliki");
   if (!LittleFS.begin(true)) Serial.println("Blad LittleFS (nawet po formatowaniu)");
   else                       Serial.println("LittleFS OK");
@@ -3182,7 +3193,7 @@ void loop() {
   serialService();
   slcanService();
 
-  // ---- ekran startowy: znika sam po SPLASH_MS albo po przycisku ----
+  // ---- splash screen: disappears after SPLASH_MS or on a button press ----
   if (splashActive) {
     if (now >= SPLASH_MS || anyButtonHeld()) {
       splashActive = false;
@@ -3194,9 +3205,9 @@ void loop() {
     return;
   }
 
-  // ---- wygaszacz: gasi tylko ekran i LED, CAN i przekazniki pracuja dalej ----
-  if (menuState == MENU_LEARN || menuState == MENU_FINDER) lastActivity = now;   // nie gas w trakcie nauki
-  // alarm paliwa: budzi ekran i pokazuje komunikat (nie przerywa nauki)
+  // ---- screen saver: turns off only the display and LED, CAN and relays keep running ----
+  if (menuState == MENU_LEARN || menuState == MENU_FINDER) lastActivity = now;   // do not blank during learning
+  // fuel alarm: wakes the display and shows a message (does not interrupt learning)
   if (fuelAlarm.pending && menuState != MENU_ALARM && menuState != MENU_LEARN && menuState != MENU_FINDER) {
     if (saverActive) {
       saverActive = false;
@@ -3208,13 +3219,13 @@ void loop() {
   if (saverActive) {
     if (anyButtonHeld()) {
       saverActive = false;
-      uiWaitRelease = true;     // przycisk budzacy nie wykonuje akcji w menu
+      uiWaitRelease = true;     // the waking button does not trigger a menu action
       lastActivity = now;
       uiDirty = true;
       display.ssd1306_command(SSD1306_DISPLAYON);
     }
     delay(5);
-    return;   // takze przy wybudzeniu: zdarzenie z tego obiegu nie trafia do menu
+    return;   // also on wake-up: the event from this pass does not reach the menu
   } else if (screenSaverEnabled && now - lastActivity > SCREENSAVER_MS) {
     saverActive = true;
     display.clearDisplay();
