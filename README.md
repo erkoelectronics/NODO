@@ -13,7 +13,7 @@ Open-source firmware for **NODO** by Erko-Electronics: a small device that liste
 
 ## Hardware
 
-ESP32-S3 · MCP2518FD (40 MHz) · TJA1462 High-Speed CAN transceiver · SSD1306 128×64 OLED · 3 buttons · RGB LED · 2 relays.
+ESP32-S3 · MCP2518FD (40 MHz) · TJA1462 High-Speed CAN transceiver · SSD1306 128×64 OLED · 3 buttons · RGB LED · 2 relays · QWIIC connector (I2C: SCL = IO2, SDA = IO3).
 
 Only the firmware is open source. The hardware design is not published — ready-made devices: **office@erkoelectronics.com**. Pin assignments are listed at the top of [`src/main.cpp`](src/main.cpp).
 

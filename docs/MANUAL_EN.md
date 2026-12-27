@@ -63,7 +63,7 @@ Everything is configured on the device itself (OLED display and 3 buttons). A co
 | Bus speeds | 100k, 125k, 250k, 500k, 1M — manual or auto-detect |
 | Outputs | 2 relays · [__ A / __ V] |
 | Interface | 128×64 OLED, 3 buttons, RGB LED, PL / EN menu |
-| Connectivity | USB (console and SLCAN adapter) |
+| Connectivity | USB (console and SLCAN adapter), QWIIC (I2C, 3.3 V) |
 | Supply | [__ V] |
 
 > NODO supports **High-Speed CAN**. Low-speed fault-tolerant CAN (e.g. 100k K-CAN in older BMWs), FlexRay and MOST are different standards — NODO cannot read them.
@@ -82,6 +82,8 @@ Everything is configured on the device itself (OLED display and 3 buttons). A co
 
 - *Switched (ignition)* — NODO runs only with the ignition on. Fine for exhaust flaps and lights.
 - *Permanent* — NODO runs all the time (the screen can sleep). Anti-theft mode works with both, because the fuel level is kept in non-volatile memory.
+
+**QWIIC connector.** A standard 4-pin JST-SH socket (SparkFun Qwiic / Adafruit STEMMA QT compatible) for external I2C modules. It is a separate I2C bus (SCL = IO2, SDA = IO3, 3.3 V, 100 kHz), independent of the display. Connect only 3.3 V modules. The `i2c` serial command lists the addresses of the connected modules.
 
 **Where to tap?** Into the bus that carries the button’s frame, as close as possible to where the load is installed. Field-tested example: **BMW F06** — K-CAN2 (500 kbit/s) at the TCB module in the trunk, twisted pair yellow/red (CAN-H) and yellow/brown (CAN-L).
 
@@ -263,6 +265,8 @@ Serial terminal (USB), end each command with Enter:
 |---|---|
 | `help` | command list |
 | `can` | bus status (speed, ACK, counters, errors) |
+| `ver` | firmware version |
+| `i2c` | scan the QWIIC bus and list device addresses |
 | `export` | fuel and alarm logs as CSV |
 | `sigs` | list Live data values |
 | `sig …` | define a value (chapter 11) |

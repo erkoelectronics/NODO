@@ -12,6 +12,7 @@
  * version. It is distributed WITHOUT ANY WARRANTY; see the LICENSE file.
  *
   * Hardware: ESP32-S3 + MCP2518FD (SPI) + OLED SSD1306 (I2C) + 3 buttons + 2 relays
+  *           + QWIIC connector (separate I2C bus, Wire1: SCL = IO2, SDA = IO3)
   * Libs:     Longan_CANFD, Adafruit SSD1306 / GFX
  *
   * Architecture:
@@ -36,7 +37,7 @@
 //   MINOR - new backward-compatible features
 //   PATCH - backward-compatible bug fixes
 #define FW_VERSION_MAJOR  0
-#define FW_VERSION_MINOR  0
+#define FW_VERSION_MINOR  1
 #define FW_VERSION_PATCH  0
 #define FW_STR_(x)        #x
 #define FW_STR(x)         FW_STR_(x)
@@ -97,6 +98,14 @@
 
 #define RELAY1 5
 #define RELAY2 6
+
+// QWIIC connector (SparkFun Qwiic / Adafruit STEMMA QT compatible, 3.3 V logic).
+// Separate I2C bus (Wire1), so external modules cannot disturb the OLED bus (Wire).
+// Note: IO3 is an ESP32-S3 strapping pin (JTAG source select) - keep only
+// pull-ups on it (as Qwiic modules have), never pull it low at boot.
+#define QWIIC_SCL   2
+#define QWIIC_SDA   3
+#define QWIIC_FREQ  100000UL   // 100 kHz standard mode - safe for long Qwiic cables
 
 #define SCREEN_WIDTH  128
 #define SCREEN_HEIGHT 64
@@ -1404,11 +1413,30 @@ static void livePrint(int i) {
                 (double)sg.scale, (double)sg.offset, sg.unit[0] ? sg.unit : "-", sg.decimals);
 }
 
+/* ---- QWIIC (I2C on Wire1) ---- */
+// Lists every address on the QWIIC bus that acknowledges. Address 0x3C is free
+// here - the OLED sits on its own bus (Wire).
+static void qwiicScan() {
+  Serial.printf("QWIIC I2C (SCL IO%d, SDA IO%d, %lu kHz):\n", QWIIC_SCL, QWIIC_SDA,
+                (unsigned long)(QWIIC_FREQ / 1000));
+  uint8_t found = 0;
+  for (uint8_t addr = 0x08; addr < 0x78; addr++) {
+    Wire1.beginTransmission(addr);
+    if (Wire1.endTransmission() == 0) {
+      Serial.printf("  0x%02X\n", addr);
+      found++;
+    }
+  }
+  if (found) Serial.printf("Znaleziono urzadzen: %u\n", found);
+  else       Serial.println("  brak urzadzen");
+}
+
 static void printHelp() {
   Serial.println("Polecenia (zakoncz Enterem):");
   Serial.println("  export  - logi paliwa jako CSV");
   Serial.println("  can     - stan CAN");
   Serial.println("  ver     - wersja firmware");
+  Serial.println("  i2c     - skan magistrali QWIIC (SCL IO2, SDA IO3)");
   Serial.println("  sigs    - lista parametrow Live data");
   Serial.println("  sig <1-6> <nazwa> <id hex> <bajt> <1|2> <le|be|les|bes> <skala> <offset> <jedn> [miejsca po przecinku]");
   Serial.println("          np. sig 1 RPM 0F3 4 2 le 0.25 0 rpm 0");
@@ -1537,6 +1565,7 @@ static void serialService() {
       if (strcasecmp(buf, "can") == 0)    { canDiagPrint(); continue; }
       if (strcasecmp(buf, "help") == 0)   { printHelp(); continue; }
       if (strcasecmp(buf, "ver") == 0)    { Serial.println("NODOv1 v" FW_VERSION); continue; }
+      if (strcasecmp(buf, "i2c") == 0)    { qwiicScan(); continue; }
       if (strcasecmp(buf, "sigs") == 0)   { for (int i = 0; i < LIVE_SIGNALS; i++) livePrint(i); continue; }
       if (strncmp(buf, "sig ", 4) == 0) {
         LiveSignal sg;
@@ -3100,6 +3129,9 @@ void setup() {
   // ---- display ----
   Wire.begin(9, 8);
   if (!display.begin(SSD1306_SWITCHCAPVCC, 0x3C)) Serial.println("OLED: brak odpowiedzi");
+
+  // ---- QWIIC: second I2C bus for external modules ----
+  if (!Wire1.begin(QWIIC_SDA, QWIIC_SCL, QWIIC_FREQ)) Serial.println("QWIIC: blad inicjalizacji I2C");
   display.setRotation(2);
   beginScreen();
   display.setCursor(14, 24);

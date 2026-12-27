@@ -61,7 +61,7 @@ Konfiguracja odbywa się na urządzeniu (ekran OLED i 3 przyciski). Komputer jes
 | Prędkości magistrali | 100k, 125k, 250k, 500k, 1M — wybór ręczny lub autodetekcja |
 | Wyjścia | 2 przekaźniki · [__ A / __ V] |
 | Interfejs | OLED 128×64, 3 przyciski, dioda RGB, menu PL / EN |
-| Łączność | USB (konsola i adapter SLCAN) |
+| Łączność | USB (konsola i adapter SLCAN), QWIIC (I2C, 3,3 V) |
 | Zasilanie | [__ V] |
 
 > NODO obsługuje **High-Speed CAN**. Wolna magistrala odporna na błędy (np. K-CAN 100k w starszych BMW), FlexRay i MOST to inne standardy — NODO ich nie odczyta.
@@ -80,6 +80,8 @@ Konfiguracja odbywa się na urządzeniu (ekran OLED i 3 przyciski). Komputer jes
 
 - *Po zapłonie* — NODO działa tylko przy włączonym zapłonie. Wystarcza do klapy wydechu i oświetlenia.
 - *Stałe* — NODO działa cały czas (ekran można wygasić). W trybie Antykradzież oba warianty działają, bo poziom paliwa jest zapamiętywany w pamięci nieulotnej.
+
+**Złącze QWIIC.** Standardowe 4-pinowe gniazdo JST-SH (zgodne z SparkFun Qwiic / Adafruit STEMMA QT) do zewnętrznych modułów I2C. To osobna magistrala I2C (SCL = IO2, SDA = IO3, 3,3 V, 100 kHz), niezależna od wyświetlacza. Podłączaj tylko moduły 3,3 V. Polecenie `i2c` na porcie szeregowym wypisuje adresy podłączonych modułów.
 
 **Gdzie się wpiąć?** Najlepiej w magistralę, na której pojawia się ramka przycisku, możliwie blisko miejsca montażu odbiornika. Przykład sprawdzony w praktyce: **BMW F06** — magistrala K-CAN2 (500 kbit/s) przy module TCB w bagażniku, para skręcona żółto-czerwona (CAN-H) i żółto-brązowa (CAN-L).
 
@@ -261,6 +263,8 @@ Terminal szeregowy (USB), każde polecenie zakończ Enterem:
 |---|---|
 | `help` | lista poleceń |
 | `can` | stan magistrali (prędkość, ACK, liczniki, błędy) |
+| `ver` | wersja firmware |
+| `i2c` | skan magistrali QWIIC i lista adresów urządzeń |
 | `export` | logi paliwa i alarmów jako CSV |
 | `sigs` | lista parametrów Live data |
 | `sig …` | definicja parametru (rozdz. 11) |
